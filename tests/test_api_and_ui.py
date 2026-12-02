@@ -151,3 +151,14 @@ def test_format_economic_result_fee_hurdle():
     assert "WIN" in res_win
     assert "+0.56% net" in res_win
 
+
+def test_summarize_telemetry_breakdown_aggregates_cleanly():
+    empty_res = app._summarize_telemetry_breakdown([])
+    assert empty_res["total_calls"] == 0 and empty_res["success_rate_pct"] is None
+    rows = [
+        {"Service": "gemini_api", "Endpoint": "postmortem", "Status": 200, "Calls": 3, "Avg ms": 200.0},
+        {"Service": "gemini_api", "Endpoint": "rag_embed", "Status": 429, "Calls": 1, "Avg ms": 100.0},
+    ]
+    res = app._summarize_telemetry_breakdown(rows)
+    assert res["total_calls"] == 4 and res["success_rate_pct"] == 75.0 and res["avg_latency_ms"] == 175.0
+
