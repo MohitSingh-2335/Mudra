@@ -5,6 +5,14 @@ Small chores, formatting edits, and minor single-file cleanups live only in Git 
 
 ---
 
+## [1.2.1] - 2026-12-02
+
+### Fixed
+- **ChromaDB RAG Sync & Diagnostics ([`src/ai/rag.py`](src/ai/rag.py), [`app.py`](app.py)):** Projected Neon RAG fetches onto `11` needed columns, capped cold-start Gemini indexing at `80` predictions (`40`-item batches under Google's `100` embeddings/min free-tier quota) while mirroring `150` rows locally into free ONNX MiniLM, added `1800s` periodic re-sync, removed fake hash fallback outside `pytest`, silenced Chroma `0.5.3` `posthog.capture()` log errors, and surfaced ChromaDB/Neon failures explicitly in Tab 4.
+- **Windows Entrypoint Preload, Schema Routing & App Version ([`config.py`](config.py), [`scripts/run_pipeline.py`](scripts/run_pipeline.py), [`src/api.py`](src/api.py), [`src/engine.py`](src/engine.py), [`app.py`](app.py)):** Preloaded `src` (`onnxruntime`) before `numpy`/`pandas`/`shap` across standalone scripts and core modules (`run_pipeline.py`, `api.py`, `engine.py`, `backtesting.py`, `explainability.py`, `model_training.py`, `ai/workflow.py`) to eliminate Windows `0xC0000005` startup crashes, routed registered models' `regressor_features` explicitly in both `app.py` and the shadow prediction loop in `src/engine.py`, and shared `APP_VERSION` (`1.2.1`) across `config.py`, the Streamlit sidebar footer, and FastAPI (`100/100` tests passing).
+
+---
+
 ## [1.2.0] - 2026-12-02
 
 ### Improved
