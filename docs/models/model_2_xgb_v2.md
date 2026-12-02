@@ -76,14 +76,14 @@ All metrics evaluated against the locked 6,998-hour out-of-sample holdout test p
 ## 5. Strengths & What Worked
 
 1. **Successful Removal of Raw Price Levels:** Eliminated raw Bitcoin dollar levels (`close_lag_1`, `Rolling_Mean_Close`, `bb_high`, `bb_low`, `ema_10`, `ema_30`), ensuring that the model does not memorize historical absolute price numbers.
-2. **Pseudo-Huber Loss Robustness:** Replaced standard squared error loss with `reg:pseudohubererror`, providing linear penalty scaling on extreme returns and reducing regressor sensitivity to violent exchange flash wicks.
-3. **Operational Shadow Deployment:** Successfully integrated into `src/engine.py` and `app.py`, executing live hourly predictions in shadow consensus mode alongside Model 1 without disrupting live paper trading.
+2. **Pseudo-Huber Outlier Protection:** Replaced standard squared error loss with `reg:pseudohubererror`, scaling extreme return penalties linearly to reduce sensitivity to sudden price wicks.
+3. **Operational Shadow Deployment:** Integrated into `src/engine.py` and `app.py`, logging live hourly shadow predictions alongside Model 1 without disrupting live paper trading.
 
 ---
 
 ## 6. Weaknesses & Honest Post-Mortem Findings
 
-1. **Stationarity Incompleteness (15 Leaking Features):** A rigorous codebase audit revealed that while explicit price levels were removed, **15 of Model 2's 36 features remained non-stationary**:
+1. **Incomplete Stationarity (15 Leaking Features):** A codebase audit showed that while explicit price levels were removed, **15 of Model 2's 36 features remained non-stationary**:
    - *8 Raw USD Differences/Spreads:* `Price Change` ($close - open$), `vol_1h` ($high - low$), `vol_mean_6h`, `vol_std_6h`, `vol_max_6h`, `vol_min_6h`, `macd` (raw USD EMA difference), and `price_volatility_interaction` ($close \times Volatility$). When Bitcoin quadrupled from $25,000 to $95,000+, these dollar spreads expanded 4-fold, causing severe distribution shift in the test set.
    - *7 Drifting Volumes & Network Counts:* `volume`, `volume_lag_1`, `number_of_trades`, `taker_buy_base_volume`, `trades_mean_6h`, `onchain_num_tx`, `onchain_hash_rate`. Raw Bitcoin volume and transaction counts fluctuate with market cycles and network adoption over multi-year periods.
 2. **Feature Implementation Bug:** In `src/feature_engineering.py` line 70, `sma_10_dist_pct` is computed as `(close - Rolling_Mean_Close) / Rolling_Mean_Close`. However, line 25 defines `Rolling_Mean_Close = df['close'].rolling(5).mean()`. The feature is mathematically a 5-hour SMA distance despite its name.
