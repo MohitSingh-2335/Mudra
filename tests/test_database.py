@@ -317,4 +317,41 @@ def test_db_summary_helpers_and_honest_offline_defaults(in_memory_db, monkeypatc
     assert kpis["query_failed"] is True and "total_equity_usd" not in kpis
 
 
+def test_low_egress_postmortem_and_telemetry_aggregation(in_memory_db, monkeypatch):
+    from contextlib import contextmanager
+    import src.database as src_db
+    from src.database import ApiTelemetry, HourlyPostmortem, get_api_telemetry_breakdown, get_latest_hourly_postmortems
+
+    session = in_memory_db[0]
+
+    @contextmanager
+    def mock_get_db():
+        yield session
+
+    monkeypatch.setattr(src_db, "get_db", mock_get_db)
+
+    t0 = datetime.now(timezone.utc)
+    tick = MarketTick(timestamp=t0, open=65000.0, high=65100.0, low=64900.0, close=65050.0, volume=12.0)
+    session.add(tick)
+    session.flush()
+    session.add(HourlyPostmortem(
+        tick_id=tick.id, news_headlines=["BTC holds range"], feature_snapshot={"large_blob": [1, 2, 3]},
+        gemini_full_analysis={"market_summary": "Balanced flow."}, gemini_status="OK",
+    ))
+    session.add_all([
+        ApiTelemetry(timestamp=t0, service_name="gemini_api", endpoint="gemini-3.1-flash-lite:postmortem", latency_ms=100.0, status_code=200),
+        ApiTelemetry(timestamp=t0, service_name="gemini_api", endpoint="gemini-3.1-flash-lite:postmortem", latency_ms=300.0, status_code=200),
+        ApiTelemetry(timestamp=t0, service_name="gemini_api", endpoint="gemini-embedding-001:rag_embed", latency_ms=50.0, status_code=429),
+    ])
+    session.commit()
+
+    pms = get_latest_hourly_postmortems(limit=3)
+    assert len(pms) == 1 and "feature_snapshot" not in pms[0]
+    assert pms[0]["gemini_status"] == "OK"
+
+    brk = get_api_telemetry_breakdown(hours=24)
+    assert brk[0]["Endpoint"] == "gemini-3.1-flash-lite:postmortem" and brk[0]["Calls"] == 2 and brk[0]["Avg ms"] == 200.0
+    assert len(brk) == 2
+
+
 
