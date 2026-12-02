@@ -1,14 +1,21 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import logging
+from pathlib import Path
+import sys
 from typing import Any, Dict, List, Optional
 
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+import src  # noqa: F401 - preload onnxruntime before shap/numpy on Windows
 from fastapi import FastAPI, HTTPException, Query, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
 import shap
 
-from config import ACTIVE_MODEL_VERSION, CLASSIFIER_FEATURES, REGRESSOR_FEATURES
+from config import ACTIVE_MODEL_VERSION, APP_VERSION, CLASSIFIER_FEATURES, REGRESSOR_FEATURES
 from src.ai.llm import MarketAnalystReport, generate_market_commentary
 from src.ai.workflow import run_trading_graph
 from src.explainability import explain_single_prediction
@@ -140,7 +147,7 @@ async def lifespan(app: FastAPI):
     models.clear()
 
 
-app = FastAPI(title="Mudra Quantitative Trading API", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title="Mudra Quantitative Trading API", version=APP_VERSION, lifespan=lifespan)
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
 
 
