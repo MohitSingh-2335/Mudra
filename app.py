@@ -60,7 +60,7 @@ from src.ai.mcp_client import fetch_mcp_context
 from src.ai.rag import get_rag_collection, get_rag_cooldown_remaining_sec, get_rag_embedding_mode, query_similar_error_memories
 from src.ai.workflow import fetch_historical_candles, get_multi_model_consensus, run_trading_graph
 from src.database import (
-    get_api_telemetry_breakdown, get_api_telemetry_summary, get_latest_council_audit,
+    get_api_telemetry_breakdown, get_latest_council_audit,
     get_latest_hourly_postmortems, get_latest_market_ticks, get_model_reconciled_counts,
     get_portfolio_history, get_portfolio_kpis, get_reconciliation_history,
     get_reconciliation_kpis, test_connection,
@@ -973,7 +973,7 @@ def render_ground_truth_html_table(df_subset: pd.DataFrame) -> None:
 # 3. DATA FETCHING (NEON POSTGRESQL & BINANCE VISION)
 # ---------------------------------------------------------------------------
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=300)
 def fetch_live_market_candles(symbol: str = "BTCUSDT") -> pd.DataFrame:
     try:
         df = fetch_historical_candles(symbol=symbol, limit=100)
@@ -991,8 +991,26 @@ def fetch_live_market_candles(symbol: str = "BTCUSDT") -> pd.DataFrame:
         return empty
 
 
-@st.cache_data(ttl=60)
-def fetch_cloud_database_state(current_price: Optional[float]):
+def _summarize_telemetry_breakdown(breakdown_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    # Derive 24h API health totals from SQL-aggregated breakdown rows without a second Neon scan.
+    if not breakdown_rows:
+        return {"total_calls": 0, "success_rate_pct": None, "avg_latency_ms": 0.0, "query_failed": False}
+    total = sum(int(r.get("Calls") or 0) for r in breakdown_rows)
+    if total <= 0:
+        return {"total_calls": 0, "success_rate_pct": None, "avg_latency_ms": 0.0, "query_failed": False}
+    successes = sum(int(r.get("Calls") or 0) for r in breakdown_rows if 200 <= int(r.get("Status") or 0) < 400)
+    weighted_lat = sum(int(r.get("Calls") or 0) * float(r.get("Avg ms") or 0.0) for r in breakdown_rows)
+    return {
+        "total_calls": total,
+        "success_rate_pct": round((successes / total) * 100.0, 1),
+        "avg_latency_ms": round(weighted_lat / total, 1),
+        "query_failed": False,
+    }
+
+
+@st.cache_data(ttl=1800)
+def fetch_cloud_database_state():
+    # Cache Neon telemetry for 30m and fetch minimal row/JSON limits to keep Free Plan egress low.
     fallback = {
         "db_ok": False, "db_ver": "Offline", "db_lat": 0.0, "db_error": "Database unavailable",
         "ticks_df": pd.DataFrame(), "rec_df": pd.DataFrame(), "rec_kpis": {}, "latest_audit": None,
@@ -1004,41 +1022,40 @@ def fetch_cloud_database_state(current_price: Optional[float]):
         db_ok, db_ver, db_lat = test_connection()
         if not db_ok:
             return fallback
-        ticks_df = get_latest_market_ticks(limit=500)
-        port_price = current_price if (current_price is not None and float(current_price) > 0) else (
-            float(ticks_df["close"].iloc[-1]) if not ticks_df.empty else None
-        )
+        ticks_df = get_latest_market_ticks(limit=5)
+        port_price = float(ticks_df["close"].iloc[-1]) if not ticks_df.empty else None
+        breakdown = get_api_telemetry_breakdown(hours=24)
         return {
             "db_ok": True, "db_ver": db_ver, "db_lat": db_lat, "db_error": None,
             "ticks_df": ticks_df,
-            "rec_df": get_reconciliation_history(limit=300),
+            "rec_df": get_reconciliation_history(limit=150),
             "rec_kpis": get_reconciliation_kpis(lookback_hours=168),
             "latest_audit": get_latest_council_audit(),
-            "port_df": get_portfolio_history(limit=500),
+            "port_df": get_portfolio_history(limit=168),
             "port_kpis": get_portfolio_kpis(current_price=float(port_price)) if port_price else {},
-            "api_telemetry": get_api_telemetry_summary(hours=24),
+            "api_telemetry": _summarize_telemetry_breakdown(breakdown),
             "model_counts": get_model_reconciled_counts(),
             "postmortems": get_latest_hourly_postmortems(limit=3),
-            "telemetry_breakdown": get_api_telemetry_breakdown(hours=24),
+            "telemetry_breakdown": breakdown,
         }
     except Exception as exc:
         fallback["db_error"] = str(exc)
         return fallback
 
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=1800)
 def fetch_model_reconciliation_kpis(model_version: str) -> Dict[str, Any]:
     # Fetch 168h and lifetime KPIs filtered to a single registered model version.
     return get_reconciliation_kpis(lookback_hours=168, model_version=model_version)
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=900)
 def fetch_cached_mcp_context(limit: int = 3) -> Dict[str, Any]:
-    # Cache live MCP derivatives and news context across Streamlit reruns for 5 minutes.
+    # Cache live MCP derivatives and news context across Streamlit reruns for 15 minutes.
     return fetch_mcp_context(limit=limit)
 
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=900)
 def fetch_cached_rag_proof(query_text: str, n_results: int = 3) -> Dict[str, Any]:
     # Query first so any Gemini 429 cooldown fallback settles before reading active collection counts.
     retrieved = query_similar_error_memories(query_text, n_results=n_results)
@@ -1067,7 +1084,7 @@ def fetch_cached_rag_proof(query_text: str, n_results: int = 3) -> Dict[str, Any
 live_market_df = fetch_live_market_candles()
 current_price = float(live_market_df["close"].iloc[-1]) if not live_market_df.empty else None
 is_stale_fallback, stale_age_hours = check_feed_staleness(live_market_df)
-db_state = fetch_cloud_database_state(current_price=current_price)
+db_state = fetch_cloud_database_state()
 
 # Sidebar Controls & System Status
 st.sidebar.title("Mudra BTC AI Engine")
@@ -1508,10 +1525,12 @@ with tab_portfolio:
 
         p1, p2, p3, p4 = st.columns(4)
         if has_port_kpis:
-            total_equity = float(port_kpis["total_equity_usd"])
             realized_pnl = float(port_kpis.get("realized_pnl_usd") or 0.0)
             cash_balance = float(port_kpis.get("cash_balance") or 0.0)
             btc_balance = float(port_kpis.get("btc_balance") or 0.0)
+            btc_val = btc_balance * (current_price or 0.0)
+            total_equity = (cash_balance + btc_val) if (btc_balance > 0 and current_price) else float(port_kpis["total_equity_usd"])
+            pnl_diff = total_equity - INITIAL_CAPITAL_USD
             pnl_diff = total_equity - INITIAL_CAPITAL_USD
             pnl_pct = (pnl_diff / INITIAL_CAPITAL_USD) * 100.0
             with p1:
@@ -1521,7 +1540,6 @@ with tab_portfolio:
             with p3:
                 st.metric("Available Cash", f"${cash_balance:,.2f}", "USDT Liquid Reserve", help="Liquid virtual capital available to open new trading positions.")
             with p4:
-                btc_val = btc_balance * (current_price or 0.0)
                 st.metric("Bitcoin Held", f"{btc_balance:.4f} BTC", f"${btc_val:,.2f} Value", help="Current spot Bitcoin position in the simulated portfolio.")
             if int(port_kpis.get("total_trades") or 0) == 0:
                 st.caption(f"0 executed trades recorded: live ML predicted returns have remained below the {MIN_HURDLE_PCT:.2f}% round-trip friction hurdle, keeping 100% of capital in cash.")
