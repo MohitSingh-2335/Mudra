@@ -6,7 +6,7 @@ Across **34,990 hours** of Binance market data under a strict leak-free chronolo
 [![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://mudra-trading.streamlit.app)
 [![CI/CD Pipeline](https://github.com/MohitSingh-2335/Mudra/actions/workflows/ci.yml/badge.svg)](https://github.com/MohitSingh-2335/Mudra/actions/workflows/ci.yml)
 [![Hourly Worker](https://github.com/MohitSingh-2335/Mudra/actions/workflows/hourly_worker.yml/badge.svg)](https://github.com/MohitSingh-2335/Mudra/actions/workflows/hourly_worker.yml)
-[![Tests Passing](https://img.shields.io/badge/pytest-96%20passed-00C087?logo=pytest&logoColor=white)](https://github.com/MohitSingh-2335/Mudra)
+[![Tests Passing](https://img.shields.io/badge/pytest-100%20passed-00C087?logo=pytest&logoColor=white)](https://github.com/MohitSingh-2335/Mudra)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-8A2BE2)](https://langchain-ai.github.io/langgraph/)
 [![PostgreSQL](https://img.shields.io/badge/Database-Neon%20PostgreSQL-00E599?logo=postgresql&logoColor=white)](https://neon.tech/)
@@ -48,8 +48,6 @@ CLEAN DATASET (34,990 Validated 1-Hour BTC/USDT Candles, 2022-07-08 to 2026-07-0
 | **Amazon Chronos-2** | Zero-Shot TSFM | Rolling 1-step (`amazon/chronos-2`) | $322.65 *(subset vs $310.06 naive)* | — | 49.60% | — | [Foundation Eval](docs/reports/foundation_model_zero_shot_evaluation.md) |
 | **Google TimesFM 2.5** | Zero-Shot TSFM | Rolling 1-step (`timesfm-2.5-200m`) | $314.65 *(subset vs $310.06 naive)* | — | 48.60% | — | [Foundation Eval](docs/reports/foundation_model_zero_shot_evaluation.md) |
 | **Salesforce Moirai 2.0** | Zero-Shot TSFM | Rolling 1-step (`moirai-2.0-R-small`) | $316.35 *(subset vs $310.06 naive)* | — | 49.20% | — | [Foundation Eval](docs/reports/foundation_model_zero_shot_evaluation.md) |
-
-**Phase Evaluation Reports:** [Classical Model Backtesting](docs/reports/classical_model_backtesting.md) · [Foundation Model Zero-Shot Evaluation](docs/reports/foundation_model_zero_shot_evaluation.md) · [Fear & Greed Feature Evaluation](docs/reports/fear_greed_feature_evaluation.md) · [On-Chain Metrics Evaluation](docs/reports/onchain_metrics_evaluation.md)
 
 ### TreeSHAP Attribution & Fee-Hurdle Backtest Proof
 
@@ -94,15 +92,16 @@ flowchart LR
 ### Production MLOps Invariants & Neon Schema
 - **Artifact & Feature Integrity:** Fail-closed SHA-256 verification before `joblib` deserialization ([`src/model_loader.py`](src/model_loader.py)) and strict schema/NaN/order enforcement prior to inference ([`src/feature_engineering.py`](src/feature_engineering.py)).
 - **8-Table Neon PostgreSQL Store ([`src/database.py`](src/database.py)):** `market_ticks`, `model_predictions` (M1/M2/M3 rows), `reconciliations`, `hourly_postmortems` (Gemini diagnosis JSON + per-row TreeSHAP drivers + headlines), `council_audits`, `paper_portfolio` (advisory-locked execution ledger), `api_telemetry`, and `model_registry`.
-### Architecture, Reports & Release Notes
+### Scope & What Mudra Does Not Cover
+- **Included:** Virtual `$10,000` paper-trading ledger (`~0.14%` fee + slippage hurdle), 1-hour Binance/Coinbase candles, CPU XGBoost/LightGBM (`M1` active, `M2`/`M3` shadow), and `T+1h` Neon audit + Gemini/MiniLM RAG.
+- **Not included:** No real-money exchange execution or brokerage keys, no order-book depth/liquidation heatmaps, no GPU deep-learning training in production, and **no Model 4 yet** (paused to accumulate clean post-Nov-25 derivatives and news hours past `168h+`).
 
-| Category | Links (Clickable Reports) |
-| :--- | :--- |
-| **Release Timeline** | [CHANGELOG.md](CHANGELOG.md) *(start `v0.1.0` `2025-07` through `v1.2.0` + known limitations)* |
-| **Design Trade-Offs** | [Architecture Decisions (ADRs)](docs/TECH_DECISIONS.md) *(Neon DB, FastMCP, Dual RAG, LangGraph, GBDTs)* |
-| **Model Cards** | [Model 1 (`xgb_onnx_v1.0.0`)](docs/models/model_1_xgb_v1.md) · [Model 2 (`xgb_v2.0.0`)](docs/models/model_2_xgb_v2.md) · [Model 3 (`lgbm_v3.0.0`)](docs/models/model_3_lgbm_v3.md) |
-| **ML Research Reports** | [Model Evolution Ledger](docs/reports/model_evolution_ledger.md) · [Phase 1: Backtesting](docs/reports/classical_model_backtesting.md) · [Phase 2: Foundation Eval](docs/reports/foundation_model_zero_shot_evaluation.md) · [Phase 3A: Fear & Greed](docs/reports/fear_greed_feature_evaluation.md) · [Phase 3B: On-Chain](docs/reports/onchain_metrics_evaluation.md) |
-| **Incident Post-Mortems** | [Leakage & SVC Lockup](docs/incidents/2026-10-09-leakage-and-svc-timeout.md) · [Cloud Geo-Block, RAM & Causality](docs/incidents/2026-10-13-cloud-feed-ram-and-causality.md) · [DB Triggers, TreeSHAP & SDK](docs/incidents/2026-11-24-postgres-sync-treesap-and-sdk.md) · [Parity & Dual RAG](docs/incidents/2026-11-25-feature-parity-and-dual-rag.md) · [Windows Teardown](docs/incidents/2026-11-25-windows-cuda-teardown.md) · [Neon 5.53 GB Egress (`-87.3%`)](docs/incidents/2026-12-02-neon-network-egress.md) |
+### Documentation Guide (What Each File Contains)
+- **Design Decisions ([`docs/TECH_DECISIONS.md`](docs/TECH_DECISIONS.md)):** Explains why Mudra uses Neon PostgreSQL, FastMCP `stdio`, dual Gemini/MiniLM RAG, LangGraph, and CPU GBDTs instead of SQLite or heavy LSTMs *(does not cover CI/Docker deployment scripts)*.
+- **Models & Promotion Gates ([`Model Evolution Ledger`](docs/reports/model_evolution_ledger.md), [M1](docs/models/model_1_xgb_v1.md), [M2](docs/models/model_2_xgb_v2.md), [M3](docs/models/model_3_lgbm_v3.md)):** Exact feature sets, hyperparameters, SHA-256 checksums, and the 5 promotion criteria explaining why M1 stays active while M2/M3 stay in shadow testing.
+- **Experiment Reports ([Phase 1](docs/reports/classical_model_backtesting.md), [Phase 2](docs/reports/foundation_model_zero_shot_evaluation.md), [Phase 3A](docs/reports/fear_greed_feature_evaluation.md), [Phase 3B](docs/reports/onchain_metrics_evaluation.md)):** Empirical negative-result benchmarks showing why OHLCV sweeps failed Bonferroni tests, zero-shot `Chronos-2`/`TimesFM 2.5`/`Moirai 2.0` scored `48.6%–49.6%`, and daily sentiment/on-chain worsened walk-forward returns (`-0.32%` / `-1.82%`). *(Covers 1h candles only; excludes tick-level microstructure.)*
+- **Production Incident Post-Mortems (`docs/incidents/`):** `6` short problem -> root-cause -> verified-fix notes: [Leakage/SVC Lockup](docs/incidents/2026-10-09-leakage-and-svc-timeout.md), [Geo-Block/RAM/Causality](docs/incidents/2026-10-13-cloud-feed-ram-and-causality.md), [Neon Triggers/TreeSHAP/SDK](docs/incidents/2026-11-24-postgres-sync-treesap-and-sdk.md), [Feature Parity & Dual RAG](docs/incidents/2026-11-25-feature-parity-and-dual-rag.md), [Windows DLL Crash](docs/incidents/2026-11-25-windows-cuda-teardown.md), and [Neon 5.53 GB Egress (`-87.3%`)](docs/incidents/2026-12-02-neon-network-egress.md).
+- **Release History ([`CHANGELOG.md`](CHANGELOG.md)):** Versioned milestone timeline (`v0.1.0` -> `v1.2.1`) and current known limits *(small code cleanups stay only in Git commit messages)*.
 
 ---
 
@@ -114,7 +113,7 @@ git clone https://github.com/MohitSingh-2335/Mudra.git
 cd Mudra
 
 pip install -r requirements.txt
-pytest tests/ -q                     # 96 passed (causality, SHA-256, engine, DB, AI layers)
+pytest tests/ -q                     # 100 passed (causality, SHA-256, engine, DB, AI layers)
 streamlit run app.py                 # Dashboard at http://localhost:8501
 uvicorn src.api:app --port 8000      # FastAPI endpoints (/health, /predict, /explain, /analyze, /agents/trade)
 python scripts/run_hourly_worker.py  # Single ingestion, M1/M2/M3 inference, T+1h reconciliation & audit cycle
@@ -124,7 +123,7 @@ python scripts/run_hourly_worker.py  # Single ingestion, M1/M2/M3 inference, T+1
 ```text
 Mudra/
 ├── README.md                     # Project overview, benchmarks & report index
-├── CHANGELOG.md                  # Versioned milestones & fixes (v0.1.0 -> v1.2.0)
+├── CHANGELOG.md                  # Versioned milestones & fixes (v0.1.0 -> v1.2.1)
 ├── app.py                        # Streamlit Cloud live monitoring UI (4 tabs + telemetry)
 ├── config.py                     # Fee friction rates, SHA-256 digests, feature schemas, Chroma config
 ├── Dockerfile / docker-compose.yml
@@ -157,7 +156,7 @@ Mudra/
 │   ├── model_loader.py           # Fail-closed SHA-256 verification & multi-model registry discovery
 │   ├── backtesting.py            # Chronological backtest & fee-hurdle sweep simulator
 │   └── api.py                    # FastAPI REST service & Pydantic v2 schemas
-└── tests/                        # 96 automated unit & integration tests (pytest)
+└── tests/                        # 100 automated unit & integration tests (pytest)
 ```
 
 ---
