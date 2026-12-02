@@ -6,7 +6,7 @@ Across **34,990 hours** of Binance market data under a strict leak-free chronolo
 [![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://mudra-trading.streamlit.app)
 [![CI/CD Pipeline](https://github.com/MohitSingh-2335/Mudra/actions/workflows/ci.yml/badge.svg)](https://github.com/MohitSingh-2335/Mudra/actions/workflows/ci.yml)
 [![Hourly Worker](https://github.com/MohitSingh-2335/Mudra/actions/workflows/hourly_worker.yml/badge.svg)](https://github.com/MohitSingh-2335/Mudra/actions/workflows/hourly_worker.yml)
-[![Tests Passing](https://img.shields.io/badge/pytest-94%20passed-00C087?logo=pytest&logoColor=white)](https://github.com/MohitSingh-2335/Mudra)
+[![Tests Passing](https://img.shields.io/badge/pytest-96%20passed-00C087?logo=pytest&logoColor=white)](https://github.com/MohitSingh-2335/Mudra)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-8A2BE2)](https://langchain-ai.github.io/langgraph/)
 [![PostgreSQL](https://img.shields.io/badge/Database-Neon%20PostgreSQL-00E599?logo=postgresql&logoColor=white)](https://neon.tech/)
@@ -94,7 +94,15 @@ flowchart LR
 ### Production MLOps Invariants & Neon Schema
 - **Artifact & Feature Integrity:** Fail-closed SHA-256 verification before `joblib` deserialization ([`src/model_loader.py`](src/model_loader.py)) and strict schema/NaN/order enforcement prior to inference ([`src/feature_engineering.py`](src/feature_engineering.py)).
 - **8-Table Neon PostgreSQL Store ([`src/database.py`](src/database.py)):** `market_ticks`, `model_predictions` (M1/M2/M3 rows), `reconciliations`, `hourly_postmortems` (Gemini diagnosis JSON + per-row TreeSHAP drivers + headlines), `council_audits`, `paper_portfolio` (advisory-locked execution ledger), `api_telemetry`, and `model_registry`.
-- **Architecture Deep Dive:** See [`docs/TECH_DECISIONS.md`](docs/TECH_DECISIONS.md) for trade-offs, fail-closed design rationale, and database invariants.
+### Architecture, Reports & Release Notes
+
+| Category | Links (Clickable Reports) |
+| :--- | :--- |
+| **Release Timeline** | [CHANGELOG.md](CHANGELOG.md) *(start `v0.1.0` to `v1.2.0` + known limitations)* |
+| **Design Trade-Offs** | [Architecture Decisions (ADRs)](docs/TECH_DECISIONS.md) *(Neon DB, FastMCP, Dual RAG, LangGraph, GBDTs)* |
+| **Model Cards** | [Model 1 (`xgb_onnx_v1.0.0`)](docs/models/model_1_xgb_v1.md) · [Model 2 (`xgb_v2.0.0`)](docs/models/model_2_xgb_v2.md) · [Model 3 (`lgbm_v3.0.0`)](docs/models/model_3_lgbm_v3.md) |
+| **ML Research Reports** | [Model Evolution Ledger](docs/reports/model_evolution_ledger.md) · [Phase 1: Backtesting](docs/reports/classical_model_backtesting.md) · [Phase 2: Foundation Eval](docs/reports/foundation_model_zero_shot_evaluation.md) · [Phase 3A: Fear & Greed](docs/reports/fear_greed_feature_evaluation.md) · [Phase 3B: On-Chain](docs/reports/onchain_metrics_evaluation.md) |
+| **Incident Post-Mortems** | [Neon 5.53 GB Egress Fix (`-87.3%`)](docs/incidents/2026-12-02-neon-network-egress.md) · [Feature Parity & Dual-Collection RAG](docs/incidents/2026-11-25-feature-parity-and-dual-rag.md) · [Windows CUDA / DLL Teardown Fix](docs/incidents/2026-11-25-windows-cuda-teardown.md) |
 
 ---
 
@@ -106,7 +114,7 @@ git clone https://github.com/MohitSingh-2335/Mudra.git
 cd Mudra
 
 pip install -r requirements.txt
-pytest tests/ -q                     # 94 passed (causality, SHA-256, engine, DB, AI layers)
+pytest tests/ -q                     # 96 passed (causality, SHA-256, engine, DB, AI layers)
 streamlit run app.py                 # Dashboard at http://localhost:8501
 uvicorn src.api:app --port 8000      # FastAPI endpoints (/health, /predict, /explain, /analyze, /agents/trade)
 python scripts/run_hourly_worker.py  # Single ingestion, M1/M2/M3 inference, T+1h reconciliation & audit cycle
@@ -115,6 +123,8 @@ python scripts/run_hourly_worker.py  # Single ingestion, M1/M2/M3 inference, T+1
 ### Repository Structure
 ```text
 Mudra/
+├── README.md                     # Project overview, benchmarks & report index
+├── CHANGELOG.md                  # Versioned milestones & fixes (v0.1.0 -> v1.2.0)
 ├── app.py                        # Streamlit Cloud live monitoring UI (4 tabs + telemetry)
 ├── config.py                     # Fee friction rates, SHA-256 digests, feature schemas, Chroma config
 ├── Dockerfile / docker-compose.yml
@@ -126,9 +136,10 @@ Mudra/
 ├── artifacts/models/             # SHA-256 verified M1/M2/M3 artifacts & JSON manifests
 ├── data/                         # Cleaned 34,990-row dataset, backtest & zero-shot CSV results
 ├── docs/
-│   ├── TECH_DECISIONS.md         # Architecture & MLOps design decisions
+│   ├── TECH_DECISIONS.md         # Architecture decision records (ADRs)
 │   ├── models/                   # Standardized Model Cards (M1, M2, M3)
-│   ├── reports/                  # Phase evaluations & Model Evolution Ledger
+│   ├── reports/                  # Phase 1-3 ML evaluations & Model Evolution Ledger
+│   ├── incidents/                # Concise production post-mortems (Before -> After proof)
 │   └── images/                   # Proof figures
 ├── scripts/
 │   ├── run_hourly_worker.py      # Production hourly worker CLI
@@ -146,7 +157,7 @@ Mudra/
 │   ├── model_loader.py           # Fail-closed SHA-256 verification & multi-model registry discovery
 │   ├── backtesting.py            # Chronological backtest & fee-hurdle sweep simulator
 │   └── api.py                    # FastAPI REST service & Pydantic v2 schemas
-└── tests/                        # 94 automated unit & integration tests (pytest)
+└── tests/                        # 96 automated unit & integration tests (pytest)
 ```
 
 ---
