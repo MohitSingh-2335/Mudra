@@ -685,3 +685,71 @@ def test_sync_hourly_persists_mcp_signals_and_council_thesis(isolated_db, monkey
     assert audit is not None
     assert "Edge below fee hurdle under muted volatility." in audit.execution_notes
     assert "Risk Critic:" in audit.execution_notes
+
+
+def test_shadow_candidate_routes_asymmetric_regressor_features(isolated_db, monkeypatch):
+    """Shadow model loop should pass distinct classifier and regressor feature subsets when manifests differ."""
+    session = isolated_db[0]
+    ts = datetime(2026, 11, 26, 10, 0, 0, tzinfo=timezone.utc)
+    candle = {
+        "timestamp": ts, "open": 91000.0, "high": 91500.0, "low": 90800.0, "close": 91200.0,
+        "volume": 1000.0, "taker_buy_base_volume": 510.0, "trades": 12000,
+    }
+    seen = {}
+
+    class _FakeClf:
+        def predict_proba(self, df):
+            seen["clf_cols"] = list(df.columns)
+            return np.array([[0.35, 0.65]])
+
+    class _FakeReg:
+        def predict(self, df):
+            seen["reg_cols"] = list(df.columns)
+            return np.array([0.0005])
+
+    monkeypatch.setattr(sync, "calculate_technical_signals", lambda **kwargs: {"f_clf": 1.2, "f_reg": 3.4})
+    monkeypatch.setattr(
+        sync,
+        "get_model_return_forecast",
+        lambda **kwargs: {
+            "expected_return_pct": 0.02, "predicted_target_price": 91218.0, "confidence": 0.55,
+            "clears_hurdle": False, "direction": "UP", "direction_probability_up": 55.0,
+            "model_version": "xgb_onnx_v1.0.0",
+        },
+    )
+    monkeypatch.setattr(
+        "src.model_loader.get_registered_models",
+        lambda: {
+            "asym_shadow_v4": {
+                "features": ["f_clf"],
+                "manifest_data": {
+                    "classifier_features": ["f_clf"],
+                    "regressor_features": ["f_reg"],
+                    "feature_schema_version": "v4_asym",
+                },
+                "classifier": _FakeClf(),
+                "regressor": _FakeReg(),
+            }
+        },
+    )
+    monkeypatch.setattr(sync, "reconcile_pending_ticks", lambda sess, tick: [])
+    monkeypatch.setattr(
+        sync,
+        "run_trading_graph",
+        lambda **kwargs: {
+            "final_decision": "HOLD", "risk_verdict": "HOLD", "strategist_action": "HOLD",
+            "strategist_conviction": 3, "kelly_fraction": 0.0, "rag_context": "",
+            "thesis": "No edge", "risk_critic_critique": "HOLD", "model_consensus": "1/1 UP",
+            "mcp_context": {},
+        },
+    )
+
+    synced, msg, _ = sync.sync_hourly_quant_cycle(force=False, candle=candle)
+    assert synced is True, msg
+    assert seen == {"clf_cols": ["f_clf"], "reg_cols": ["f_reg"]}
+
+    row = session.query(ModelPrediction).filter_by(model_version="asym_shadow_v4").one()
+    assert row.run_mode == "SHADOW"
+    assert row.feature_schema_version == "v4_asym"
+    assert row.direction_predicted == "UP"
+    assert abs(row.direction_prob_up - 0.65) < 1e-6
