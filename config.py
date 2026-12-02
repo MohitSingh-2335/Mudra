@@ -97,6 +97,7 @@ MODELS_DIR = str(BASE_DIR / "artifacts" / "models")
 REGRESSOR_MODEL_PATH = str(BASE_DIR / "artifacts" / "models" / "best_regressor_model.pkl")
 CLASSIFIER_MODEL_PATH = str(BASE_DIR / "artifacts" / "models" / "best_classifier_model.pkl")
 MODEL_MANIFEST_PATH = str(BASE_DIR / "artifacts" / "models" / "model_manifest.json")
+APP_VERSION: str = "1.2.1"
 ACTIVE_MODEL_VERSION: str = "xgb_onnx_v1.0.0"
 FEATURE_SCHEMA_VERSION: str = "v1_39features"
 REGRESSOR_MODEL_SHA256: str = "b44fba18cf2c7b51e3297e83a946d869392803a267e951a5e85ea052c63eb854"
@@ -170,7 +171,7 @@ if os.path.exists(MODEL_MANIFEST_PATH):
         _logger.warning("Could not parse model manifest %s: %s", MODEL_MANIFEST_PATH, exc)
 
 __all__ = [
-    "BASE_DIR", "INITIAL_CAPITAL_USD", "PORTFOLIO_ADVISORY_LOCK_ID", "TAKER_FEE_RATE",
+    "APP_VERSION", "BASE_DIR", "INITIAL_CAPITAL_USD", "PORTFOLIO_ADVISORY_LOCK_ID", "TAKER_FEE_RATE",
     "SLIPPAGE_RATE", "TOTAL_FRICTION_PER_SIDE_RATE", "ROUND_TRIP_FRICTION_RATE", "MIN_HURDLE_RATE",
     "TAKER_FEE_PCT", "SLIPPAGE_PCT", "TOTAL_FRICTION_PER_SIDE_PCT", "ROUND_TRIP_FRICTION_PCT",
     "MIN_HURDLE_PCT", "_parse_execution_cost_rate", "MODELS_DIR", "REGRESSOR_MODEL_PATH",
