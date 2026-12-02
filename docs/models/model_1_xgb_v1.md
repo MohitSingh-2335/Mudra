@@ -74,15 +74,15 @@ All metrics evaluated against the locked 6,998-hour out-of-sample holdout test p
 
 ## 5. Strengths & What Worked
 
-1. **Robust Directional Edge:** Sustained 53.26% accuracy across 6,998 out-of-sample test hours, demonstrating that short-term Bitcoin directional bias is not purely random.
-2. **Order-Flow Dominance:** TreeSHAP interpretability revealed `taker_buy_ratio` as the single most important predictive feature, confirming that aggressive taker orders crossing the bid-ask spread drive immediate price discovery.
-3. **Low Latency & High Reliability:** Sub-2ms execution latency on CPU allows seamless integration into live Streamlit dashboards and the 4-agent LangGraph council.
+1. **Consistent Holdout Directional Edge:** Sustained 53.26% accuracy across 6,998 out-of-sample test hours, showing short-term directional bias slightly above a coin flip.
+2. **Order-Flow Dominance:** TreeSHAP interpretability revealed `taker_buy_ratio` as the single most important predictive feature, showing aggressive taker orders help short-term direction.
+3. **Low Latency:** Sub-2ms execution latency on CPU runs cleanly inside the Streamlit dashboard and LangGraph council.
 
 ---
 
 ## 6. Weaknesses & Honest Post-Mortem Findings
 
-1. **Non-Stationary Feature Leakage:** The classifier schema includes raw price levels (`close_lag_1`, `Rolling_Mean_Close`, `bb_high`, `bb_low`, `ema_10`, `ema_30`). When Bitcoin's price expanded from $25,000 to $95,000+, these features suffered severe covariate shift, forcing tree leaves to split on historical price values that never occurred during training.
+1. **Price-Scale Feature Drift:** The classifier schema includes raw price levels (`close_lag_1`, `Rolling_Mean_Close`, `bb_high`, `bb_low`, `ema_10`, `ema_30`). When Bitcoin moved between $25,000 and $95,000+, tree thresholds trained on old dollar levels went out of distribution.
 2. **Regression Extrapolation Failure:** The regressor failed to beat naive persistence in USD RMSE ($399.47 vs. $398.77) because decision trees predict constants on bounded partitions and cannot extrapolate unbounded macro trends.
 3. **Fee Drag Sensitivity:** While 53.26% directional accuracy is statistically real, backtesting confirmed that trading every single hour results in severe capital loss (-92.47%) due to 0.14% round-trip exchange fees.
 
