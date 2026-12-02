@@ -52,12 +52,12 @@ section[data-testid="stSidebar"] { background-color: #0B0E14 !important; border-
 st.markdown(CUSTOM_DASHBOARD_CSS, unsafe_allow_html=True)
 
 from config import (
-    CLASSIFIER_MODEL_PATH, CLASSIFIER_MODEL_SHA256, INITIAL_CAPITAL_USD,
+    APP_VERSION, CLASSIFIER_MODEL_PATH, CLASSIFIER_MODEL_SHA256, INITIAL_CAPITAL_USD,
     MIN_HURDLE_PCT, REGRESSOR_MODEL_PATH, REGRESSOR_MODEL_SHA256,
     ROUND_TRIP_FRICTION_PCT, TOTAL_FRICTION_PER_SIDE_PCT,
 )
 from src.ai.mcp_client import fetch_mcp_context
-from src.ai.rag import get_rag_collection, get_rag_cooldown_remaining_sec, get_rag_embedding_mode, query_similar_error_memories
+from src.ai.rag import get_rag_agent, get_rag_collection, get_rag_cooldown_remaining_sec, get_rag_embedding_mode, query_similar_error_memories
 from src.ai.workflow import fetch_historical_candles, get_multi_model_consensus, run_trading_graph
 from src.database import (
     get_api_telemetry_breakdown, get_latest_council_audit,
@@ -658,27 +658,30 @@ def generate_registered_model_forecast(
     if reg_model is None:
         return None
     try:
-        c_feats = model_spec.get("features", [])
+        m_data = model_spec.get("manifest_data") or {}
+        c_feats = model_spec.get("classifier_features") or m_data.get("classifier_features") or model_spec.get("features", [])
+        r_feats = model_spec.get("regressor_features") or m_data.get("regressor_features") or c_feats
         f_dict = dict(precomputed_features if precomputed_features is not None else fe.extract_features_for_inference(live_df))
         # Model 3 uses true 10-period SMA distance while keeping the 5-period feature intact for Model 2.
         if str(model_version).startswith("lgbm_v3") and "sma_10_true_dist_pct" in f_dict:
             f_dict["sma_10_dist_pct"] = f_dict["sma_10_true_dist_pct"]
-        if not c_feats or not all(k in f_dict for k in c_feats):
+        if not r_feats or not all(k in f_dict for k in r_feats):
             return None
-        inp = pd.DataFrame([{k: f_dict[k] for k in c_feats}])
-        pred_ret = float(reg_model.predict(inp)[0])
+        reg_inp = pd.DataFrame([{k: f_dict[k] for k in r_feats}])
+        pred_ret = float(reg_model.predict(reg_inp)[0])
         curr_price = float(live_df["close"].iloc[-1])
         pred_move = curr_price * pred_ret
 
         prob_up, prob_down = 50.0, 50.0
         pred_dir = "UP" if pred_ret >= 0.0 else "DOWN"
-        if clf_model is not None:
+        if clf_model is not None and c_feats and all(k in f_dict for k in c_feats):
+            clf_inp = reg_inp if c_feats == r_feats else pd.DataFrame([{k: f_dict[k] for k in c_feats}])
             if hasattr(clf_model, "predict_proba"):
-                probs = clf_model.predict_proba(inp)[0]
+                probs = clf_model.predict_proba(clf_inp)[0]
                 prob_down, prob_up = float(probs[0]) * 100.0, float(probs[1]) * 100.0
                 pred_dir = "UP" if prob_up >= 50.0 else "DOWN"
             elif hasattr(clf_model, "predict"):
-                pred_c = int(clf_model.predict(inp)[0])
+                pred_c = int(clf_model.predict(clf_inp)[0])
                 pred_dir = "UP" if pred_c == 1 else "DOWN"
                 prob_up, prob_down = (60.0, 40.0) if pred_c == 1 else (40.0, 60.0)
 
@@ -1057,23 +1060,33 @@ def fetch_cached_mcp_context(limit: int = 3) -> Dict[str, Any]:
 
 @st.cache_data(ttl=900)
 def fetch_cached_rag_proof(query_text: str, n_results: int = 3) -> Dict[str, Any]:
-    # Query first so any Gemini 429 cooldown fallback settles before reading active collection counts.
-    retrieved = query_similar_error_memories(query_text, n_results=n_results)
-    rag_col = get_rag_collection()
-    if not rag_col:
-        return {"available": False}
-    total_docs = rag_col.count()
-    all_ids = rag_col.get().get("ids", [])
-    neon_docs = len([i for i in all_ids if str(i).startswith("neon_pred_")])
-    return {
-        "available": True,
-        "total_docs": total_docs,
-        "neon_docs": neon_docs,
-        "rule_docs": max(0, total_docs - neon_docs),
-        "retrieved": retrieved,
-        "embedding_mode": get_rag_embedding_mode(),
-        "cooldown_remaining_sec": get_rag_cooldown_remaining_sec(),
-    }
+    # Query ChromaDB episodic memory and return real index counts or explicit error details.
+    try:
+        rag_agent = get_rag_agent()
+        retrieved = query_similar_error_memories(query_text, n_results=n_results)
+        rag_col = getattr(rag_agent, "collection", None) or get_rag_collection()
+        if not rag_col:
+            return {
+                "available": False,
+                "error": getattr(rag_agent, "last_error", None) or "ChromaDB collection uninitialized.",
+                "neon_error": getattr(rag_agent, "last_neon_error", None),
+            }
+        total_docs = rag_col.count()
+        all_ids = rag_col.get(include=[]).get("ids", [])
+        neon_docs = len([i for i in all_ids if str(i).startswith(("neon_pred_", "reconciled_tick_"))])
+        return {
+            "available": True,
+            "total_docs": total_docs,
+            "neon_docs": neon_docs,
+            "rule_docs": max(0, total_docs - neon_docs),
+            "retrieved": retrieved,
+            "embedding_mode": get_rag_embedding_mode(),
+            "cooldown_remaining_sec": get_rag_cooldown_remaining_sec(),
+            "neon_error": getattr(rag_agent, "last_neon_error", None),
+            "rag_error": getattr(rag_agent, "last_error", None),
+        }
+    except Exception as exc:
+        return {"available": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 # ---------------------------------------------------------------------------
@@ -1142,9 +1155,9 @@ with st.sidebar.expander("24h Service & Quota Telemetry", expanded=False):
         st.caption("No 24h telemetry records available.")
 
 st.sidebar.markdown(
-    """
+    f"""
     <div class="sidebar-footer">
-        <strong>Mudra Quantitative System</strong><br>
+        <strong>Mudra Quantitative System · v{html.escape(APP_VERSION)}</strong><br>
         24/7 Autonomous Pipeline · Multi-Model ML (XGBoost + LightGBM) • LangGraph + MCP<br>
         Neon PostgreSQL Ground Truth
     </div>
@@ -1531,7 +1544,6 @@ with tab_portfolio:
             btc_val = btc_balance * (current_price or 0.0)
             total_equity = (cash_balance + btc_val) if (btc_balance > 0 and current_price) else float(port_kpis["total_equity_usd"])
             pnl_diff = total_equity - INITIAL_CAPITAL_USD
-            pnl_diff = total_equity - INITIAL_CAPITAL_USD
             pnl_pct = (pnl_diff / INITIAL_CAPITAL_USD) * 100.0
             with p1:
                 st.metric("Total Account Equity", f"${total_equity:,.2f}", f"{format_signed_usd(pnl_diff)} ({pnl_pct:+.2f}%)", help="Current total portfolio value (Liquid Cash + Mark-to-Market Bitcoin).")
@@ -1692,8 +1704,14 @@ with tab_agent:
                             st.markdown(f"- <span style='font-size: 0.8rem; font-family: monospace; color: #C9D1D9;'>{doc_text}</span>", unsafe_allow_html=True)
                     else:
                         st.caption("No episodic outcome memories matching query.")
-        except Exception:
-            pass
+                    if neon_docs == 0:
+                        neon_err = rag_proof.get("neon_error")
+                        st.warning(f"0 Neon predictions indexed in ChromaDB ({neon_err})." if neon_err else "0 Neon predictions indexed in ChromaDB yet.")
+            else:
+                err_msg = rag_proof.get("error") or "ChromaDB collection unavailable."
+                st.error(f"ChromaDB Episodic RAG unavailable: {err_msg}")
+        except Exception as rag_exc:
+            st.error(f"ChromaDB Episodic RAG failed: {type(rag_exc).__name__}: {rag_exc}")
 
         live_council = st.session_state.get("council_state")
         audit_data = db_state.get("latest_audit") or {}
