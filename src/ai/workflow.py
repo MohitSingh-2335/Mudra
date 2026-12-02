@@ -4,9 +4,16 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
+import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional, Tuple, TypedDict, Union
 
+ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+import src  # noqa: F401 - preload onnxruntime before pandas on Windows
 import pandas as pd
 import requests
 from langgraph.graph import END, StateGraph
