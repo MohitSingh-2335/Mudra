@@ -447,3 +447,49 @@ def test_rag_gemini_primary_fallback_and_cooldown_recovery(monkeypatch, tmp_path
     assert len(res_recovered) >= 1
     assert rag.embedding_mode == "gemini-embedding-001"
     assert rag.cooldown_remaining_sec == 0
+    rag.close()
+
+
+def test_rag_chunked_upsert_periodic_sync_and_neon_error_tracking(monkeypatch, tmp_path):
+    # Verify chunked upserts skip existing IDs, periodic re-hydration catches new rows, and Neon errors surface cleanly.
+    import src.ai.rag as ai_rag
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("MUDRA_TEST_GEMINI_RAG", "1")
+    monkeypatch.setattr(ai_llm, "_get_gemini_api_key", lambda: None)
+    monkeypatch.setattr(ai_rag.LocalMiniLMEmbedding, "_get_local_minilm", lambda self: False)
+
+    state = {"now": 5000.0, "fail_db": True, "ids": ["neon_pred_10", "neon_pred_11", "neon_pred_12"]}
+    monkeypatch.setattr(ai_rag.time, "time", lambda: state["now"])
+
+    def fake_fetch(limit=150):
+        if state["fail_db"]:
+            raise RuntimeError("Neon connection refused")
+        docs = [f"Doc text for {i}" for i in state["ids"]]
+        metas = [{"type": "episodic_outcome", "tick_id": idx} for idx, _ in enumerate(state["ids"])]
+        return list(state["ids"]), docs, metas
+
+    monkeypatch.setattr(ai_rag, "_fetch_neon_rag_records", fake_fetch)
+
+    rag = ai_rag.MarketKnowledgeRAG(db_path=str(tmp_path / "chroma_sync"), hydrate_interval_sec=60, default_hydrate_limit=150)
+    # 1. Neon failure must surface in last_neon_error rather than hiding silently
+    assert rag.hydrate_from_neon() == 0
+    assert "Neon connection refused" in (rag.last_neon_error or "")
+
+    # 2. Recover DB and upsert batch > UPSERT_BATCH_SIZE boundary via helper + sync
+    state["fail_db"] = False
+    added = rag.hydrate_from_neon()
+    assert added == 3
+    assert rag.last_neon_error is None
+
+    # Re-running immediately skips already-indexed IDs (0 duplicate inserts)
+    assert ai_rag._upsert_missing_docs(rag.local_collection, state["ids"], ["x"] * 3, [{"type": "episodic_outcome"}] * 3, batch_size=2) == 0
+
+    # 3. After interval elapses, new Neon prediction is picked up automatically on query
+    state["ids"].append("neon_pred_13")
+    state["now"] += 61.0
+    rag._last_local_sync = 5000.0
+    mems = rag.query_memories("Doc text", n_results=4, where={"type": "episodic_outcome"})
+    assert len(mems) == 4
+    assert any(m["doc_id"] == "neon_pred_13" for m in mems)
+    rag.close()
