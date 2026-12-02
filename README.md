@@ -98,11 +98,11 @@ flowchart LR
 
 | Category | Links (Clickable Reports) |
 | :--- | :--- |
-| **Release Timeline** | [CHANGELOG.md](CHANGELOG.md) *(start `v0.1.0` to `v1.2.0` + known limitations)* |
+| **Release Timeline** | [CHANGELOG.md](CHANGELOG.md) *(start `v0.1.0` `2025-07` through `v1.2.0` + known limitations)* |
 | **Design Trade-Offs** | [Architecture Decisions (ADRs)](docs/TECH_DECISIONS.md) *(Neon DB, FastMCP, Dual RAG, LangGraph, GBDTs)* |
 | **Model Cards** | [Model 1 (`xgb_onnx_v1.0.0`)](docs/models/model_1_xgb_v1.md) · [Model 2 (`xgb_v2.0.0`)](docs/models/model_2_xgb_v2.md) · [Model 3 (`lgbm_v3.0.0`)](docs/models/model_3_lgbm_v3.md) |
 | **ML Research Reports** | [Model Evolution Ledger](docs/reports/model_evolution_ledger.md) · [Phase 1: Backtesting](docs/reports/classical_model_backtesting.md) · [Phase 2: Foundation Eval](docs/reports/foundation_model_zero_shot_evaluation.md) · [Phase 3A: Fear & Greed](docs/reports/fear_greed_feature_evaluation.md) · [Phase 3B: On-Chain](docs/reports/onchain_metrics_evaluation.md) |
-| **Incident Post-Mortems** | [Neon 5.53 GB Egress Fix (`-87.3%`)](docs/incidents/2026-12-02-neon-network-egress.md) · [Feature Parity & Dual-Collection RAG](docs/incidents/2026-11-25-feature-parity-and-dual-rag.md) · [Windows CUDA / DLL Teardown Fix](docs/incidents/2026-11-25-windows-cuda-teardown.md) |
+| **Incident Post-Mortems** | [Leakage & SVC Lockup](docs/incidents/2026-10-09-leakage-and-svc-timeout.md) · [Cloud Geo-Block, RAM & Causality](docs/incidents/2026-10-13-cloud-feed-ram-and-causality.md) · [DB Triggers, TreeSHAP & SDK](docs/incidents/2026-11-24-postgres-sync-treesap-and-sdk.md) · [Parity & Dual RAG](docs/incidents/2026-11-25-feature-parity-and-dual-rag.md) · [Windows Teardown](docs/incidents/2026-11-25-windows-cuda-teardown.md) · [Neon 5.53 GB Egress (`-87.3%`)](docs/incidents/2026-12-02-neon-network-egress.md) |
 
 ---
 
