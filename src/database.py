@@ -660,50 +660,70 @@ def get_model_reconciled_counts() -> Dict[str, int]:
 
 
 def get_latest_hourly_postmortems(limit: int = 3) -> List[Dict[str, Any]]:
-    # Fetches recent Gemini post-mortem diagnoses, headlines, and per-row TreeSHAP drivers
+    # Fetches recent Gemini post-mortem diagnoses, omitting large redundant feature_snapshot JSON over the wire.
     try:
         with get_db() as s:
             rows = s.execute(
-                select(HourlyPostmortem, MarketTick.timestamp)
+                select(
+                    HourlyPostmortem.id,
+                    HourlyPostmortem.tick_id,
+                    HourlyPostmortem.created_at,
+                    HourlyPostmortem.gemini_status,
+                    HourlyPostmortem.news_headlines,
+                    HourlyPostmortem.gemini_full_analysis,
+                    HourlyPostmortem.error_detail,
+                    MarketTick.timestamp,
+                )
                 .outerjoin(MarketTick, HourlyPostmortem.tick_id == MarketTick.id)
                 .order_by(desc(HourlyPostmortem.id))
                 .limit(max(1, min(int(limit), 20)))
             ).all()
             return [
                 {
-                    "id": pm.id,
-                    "tick_id": pm.tick_id,
+                    "id": pm_id,
+                    "tick_id": tick_id,
                     "tick_timestamp": tick_ts.isoformat() if hasattr(tick_ts, "isoformat") else str(tick_ts or ""),
-                    "created_at": pm.created_at.isoformat() if hasattr(pm.created_at, "isoformat") else str(pm.created_at),
-                    "gemini_status": pm.gemini_status,
-                    "news_headlines": pm.news_headlines or [],
-                    "gemini_full_analysis": pm.gemini_full_analysis or {},
-                    "error_detail": pm.error_detail,
+                    "created_at": created_at.isoformat() if hasattr(created_at, "isoformat") else str(created_at),
+                    "gemini_status": gemini_status,
+                    "news_headlines": news_headlines or [],
+                    "gemini_full_analysis": gemini_full_analysis or {},
+                    "error_detail": error_detail,
                 }
-                for pm, tick_ts in rows
+                for pm_id, tick_id, created_at, gemini_status, news_headlines, gemini_full_analysis, error_detail, tick_ts in rows
             ]
     except Exception:
         return []
 
 
 def get_api_telemetry_breakdown(hours: int = 24) -> List[Dict[str, Any]]:
-    # Summarizes rolling 24h external API calls by service, endpoint, and HTTP status code
+    # Aggregates rolling 24h external API calls directly in SQL to minimize network transfer.
     try:
         cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
         with get_db() as s:
             rows = s.execute(
-                select(ApiTelemetry.service_name, ApiTelemetry.endpoint, ApiTelemetry.status_code, ApiTelemetry.latency_ms)
+                select(
+                    ApiTelemetry.service_name,
+                    ApiTelemetry.endpoint,
+                    ApiTelemetry.status_code,
+                    func.count(ApiTelemetry.id),
+                    func.avg(ApiTelemetry.latency_ms),
+                )
                 .where(ApiTelemetry.timestamp >= cutoff)
+                .group_by(ApiTelemetry.service_name, ApiTelemetry.endpoint, ApiTelemetry.status_code)
             ).all()
             if not rows:
                 return []
-            buckets: Dict[Tuple[str, str, int], List[float]] = {}
-            for svc, ep, code, lat in rows:
-                buckets.setdefault((str(svc), str(ep), int(code or 0)), []).append(float(lat or 0.0))
-            return [
-                {"Service": svc, "Endpoint": ep, "Status": code, "Calls": len(lats), "Avg ms": round(sum(lats) / len(lats), 1)}
-                for (svc, ep, code), lats in sorted(buckets.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+            summary_rows = [
+                {
+                    "Service": str(svc),
+                    "Endpoint": str(ep),
+                    "Status": int(code or 0),
+                    "Calls": int(cnt or 0),
+                    "Avg ms": round(float(avg_lat or 0.0), 1),
+                }
+                for svc, ep, code, cnt, avg_lat in rows
             ]
+            return sorted(summary_rows, key=lambda r: (-r["Calls"], (r["Service"], r["Endpoint"], r["Status"])))
     except Exception:
         return []
 
