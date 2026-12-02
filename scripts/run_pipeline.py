@@ -6,12 +6,13 @@ from pathlib import Path
 import shutil
 import sys
 from typing import Union
-import pandas as pd
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+import src  # noqa: F401 - preload onnxruntime before pandas/numpy on Windows
+import pandas as pd
 import config
 import src.model_loader as model_loader
 from src.data_preprocessing import (
