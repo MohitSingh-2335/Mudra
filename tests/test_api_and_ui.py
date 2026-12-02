@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 import app
 from app import format_economic_result
-from config import CLASSIFIER_FEATURES, FEATURED_BTC_DATA_PATH, REGRESSOR_FEATURES
+from config import APP_VERSION, CLASSIFIER_FEATURES, FEATURED_BTC_DATA_PATH, REGRESSOR_FEATURES
 from src.api import ACTIVE_MODEL_VERSION, app as fastapi_app
 
 
@@ -31,6 +31,7 @@ def sample_features_payload():
 
 def test_health_check(client):
     res = client.get("/health")
+    assert fastapi_app.version == APP_VERSION
     assert res.status_code == 200 and res.json()["status"] == "ok" and res.json()["model_version"] == ACTIVE_MODEL_VERSION
 
 
@@ -161,4 +162,54 @@ def test_summarize_telemetry_breakdown_aggregates_cleanly():
     ]
     res = app._summarize_telemetry_breakdown(rows)
     assert res["total_calls"] == 4 and res["success_rate_pct"] == 75.0 and res["avg_latency_ms"] == 175.0
+
+
+def test_fetch_cached_rag_proof_surfaces_errors_honestly(monkeypatch):
+    app.fetch_cached_rag_proof.clear()
+    monkeypatch.setattr(app, "get_rag_agent", lambda: (_ for _ in ()).throw(RuntimeError("Chroma index corrupted")))
+    err_res = app.fetch_cached_rag_proof("test query", n_results=3)
+    assert err_res["available"] is False
+    assert "Chroma index corrupted" in err_res["error"]
+
+    class _FakeCol:
+        def count(self):
+            return 10
+
+        def get(self, include=None):
+            return {"ids": ["taker_ratio", "neon_pred_1", "reconciled_tick_2"]}
+
+    class _FakeAgent:
+        collection = _FakeCol()
+        last_error = None
+        last_neon_error = None
+
+    app.fetch_cached_rag_proof.clear()
+    monkeypatch.setattr(app, "get_rag_agent", lambda: _FakeAgent())
+    monkeypatch.setattr(app, "query_similar_error_memories", lambda q, n_results=3: [{"document": "sample outcome"}])
+    monkeypatch.setattr(app, "get_rag_embedding_mode", lambda: "gemini-embedding-001")
+    monkeypatch.setattr(app, "get_rag_cooldown_remaining_sec", lambda: 0)
+    ok_res = app.fetch_cached_rag_proof("test query", n_results=3)
+    assert ok_res["available"] is True and ok_res["neon_docs"] == 2 and ok_res["rule_docs"] == 8
+
+
+def test_app_generate_registered_model_forecast_asymmetric_schemas():
+    # Verify asymmetric regressor vs classifier manifest schemas route to respective models cleanly.
+    live_df = pd.DataFrame({
+        "timestamp": pd.date_range("2026-07-01", periods=40, freq="1h", tz="UTC"),
+        "open": [65000.0] * 40, "high": [65200.0] * 40, "low": [64800.0] * 40, "close": [65000.0] * 40, "volume": [100.0] * 40,
+    })
+
+    class _SymReg:
+        def predict(self, df):
+            assert list(df.columns) == ["f_reg"]
+            return [0.002]
+
+    class _SymClf:
+        def predict_proba(self, df):
+            assert list(df.columns) == ["f_clf"]
+            return [[0.3, 0.7]]
+
+    asym_spec = {"features": ["f_clf"], "manifest_data": {"classifier_features": ["f_clf"], "regressor_features": ["f_reg"]}, "regressor": _SymReg(), "classifier": _SymClf()}
+    asym_res = app.generate_registered_model_forecast(live_df, "xgb_v4.0.0", asym_spec, precomputed_features={"f_clf": 1.0, "f_reg": 2.0}, is_stale=False)
+    assert asym_res is not None and asym_res["direction_label"] == "UP" and asym_res["prob_up"] == pytest.approx(70.0)
 
