@@ -14,8 +14,14 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+import src  # noqa: F401 - preload onnxruntime before numpy/pandas on Windows
 import numpy as np
 import pandas as pd
 import requests
@@ -664,17 +670,22 @@ def _persist_tick_and_predictions(
             if cand_version == ACTIVE_MODEL_VERSION:
                 continue
             try:
-                c_feats = cand_spec.get("features", [])
+                m_data = cand_spec.get("manifest_data") or {}
+                c_feats = cand_spec.get("classifier_features") or m_data.get("classifier_features") or cand_spec.get("features", [])
+                r_feats = cand_spec.get("regressor_features") or m_data.get("regressor_features") or c_feats
                 c_clf, c_reg = cand_spec.get("classifier"), cand_spec.get("regressor")
-                if not (c_feats and c_clf is not None and c_reg is not None and all(k in signals_output for k in c_feats)):
+                if not (c_feats and r_feats and c_clf is not None and c_reg is not None):
                     continue
-                c_row = {k: signals_output[k] for k in c_feats}
+                if not (all(k in signals_output for k in c_feats) and all(k in signals_output for k in r_feats)):
+                    continue
+                f_map = dict(signals_output)
                 # Supply true 10-hour SMA distance for Model 3 without changing Model 2's 5-hour feature
-                if cand_version.startswith("lgbm_v3") and "sma_10_true_dist_pct" in signals_output:
-                    c_row["sma_10_dist_pct"] = signals_output["sma_10_true_dist_pct"]
-                c_input_df = pd.DataFrame([c_row])
-                c_prob_up = float(c_clf.predict_proba(c_input_df)[0, 1]) if hasattr(c_clf, "predict_proba") else 0.5
-                c_ret = float(c_reg.predict(c_input_df)[0])
+                if cand_version.startswith("lgbm_v3") and "sma_10_true_dist_pct" in f_map:
+                    f_map["sma_10_dist_pct"] = f_map["sma_10_true_dist_pct"]
+                clf_df = pd.DataFrame([{k: f_map[k] for k in c_feats}])
+                reg_df = clf_df if r_feats == c_feats else pd.DataFrame([{k: f_map[k] for k in r_feats}])
+                c_prob_up = float(c_clf.predict_proba(clf_df)[0][1]) if hasattr(c_clf, "predict_proba") else 0.5
+                c_ret = float(c_reg.predict(reg_df)[0])
                 close_f = float(candle["close"])
                 c_price = float(close_f * (1.0 + c_ret))
                 c_ret_pct = float(((c_price - close_f) / close_f) * 100.0)
@@ -686,7 +697,7 @@ def _persist_tick_and_predictions(
                     if not exists_cand:
                         session.add(ModelPrediction(
                             tick_id=current_tick.id, model_version=cand_version, run_mode="SHADOW", is_primary=False,
-                            feature_schema_version=cand_spec.get("manifest_data", {}).get("feature_schema_version", "v2_36stationary"),
+                            feature_schema_version=m_data.get("feature_schema_version", "v2_36stationary"),
                             predicted_return_pct=c_ret_pct, predicted_price_1h=c_price,
                             direction_predicted="UP" if c_prob_up >= 0.50 else "DOWN",
                             direction_prob_up=c_prob_up, clears_hurdle=bool(abs(c_ret_pct) >= MIN_HURDLE_PCT),
