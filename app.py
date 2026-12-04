@@ -837,16 +837,6 @@ def format_portfolio_rationale(row) -> str:
     return notes or "Execution logged."
 
 
-def build_model_pedigree_markdown() -> str:
-    return (
-        "| Model Version | Architecture | Status | Features | Accuracy | Log-Loss | Friction Benchmark |\n"
-        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
-        f"| **Model 1** (`xgb_onnx_v1.0.0`) | XGBoost Regressor + Classifier | Active Production | 39 Classifier / 26 Regressor | 53.26% | 0.6914 | `0.30% (Historical)` benchmark; canonical `{ROUND_TRIP_FRICTION_PCT:.2f}%` (`{TOTAL_FRICTION_PER_SIDE_PCT:.2f}%`/side) |\n"
-        f"| **Model 2** (`xgb_v2.0.0`) | XGBoost Stationary | Live Shadow | 36 (Leak-free stationary) | 52.07% | 0.6926 | Evaluated under canonical `{ROUND_TRIP_FRICTION_PCT:.2f}%` hurdle |\n"
-        f"| **Model 3** (`lgbm_v3.0.0`) | LightGBM GBDT | Shadow Candidate | 29 (Stationary + Platt) | 52.89% | 0.6913 | Evaluated under canonical `{ROUND_TRIP_FRICTION_PCT:.2f}%` hurdle |"
-    )
-
-
 def format_economic_result(row, friction_pct: float = ROUND_TRIP_FRICTION_PCT) -> str:
     # returns fee-adjusted economic proof accounting for round-trip friction
     pred_ret = float(row.get("predicted_return_pct") or 0.0)
@@ -1008,6 +998,37 @@ def _summarize_telemetry_breakdown(breakdown_rows: List[Dict[str, Any]]) -> Dict
         "success_rate_pct": round((successes / total) * 100.0, 1),
         "avg_latency_ms": round(weighted_lat / total, 1),
         "query_failed": False,
+    }
+
+
+def _compute_live_portfolio_kpis(port_kpis: Dict[str, Any], current_price: Optional[float]) -> Dict[str, Any]:
+    # Recompute mark-to-market equity and benchmark alpha from cached DB state and live BTC price.
+    cash_bal = float(port_kpis.get("cash_balance") or 0.0)
+    btc_bal = float(port_kpis.get("btc_balance") or 0.0)
+    price_f = float(current_price) if (current_price and current_price > 0) else float(port_kpis.get("current_btc_price") or 0.0)
+    btc_val = btc_bal * price_f if (btc_bal > 0 and price_f > 0) else float(port_kpis.get("btc_position_value_usd") or 0.0)
+    total_equity = (cash_bal + btc_val) if (btc_bal > 0 and price_f > 0) else float(port_kpis.get("total_equity_usd") or 0.0)
+
+    bench_eq = float(port_kpis.get("benchmark_btc_equity") or INITIAL_CAPITAL_USD)
+    cached_px = float(port_kpis.get("current_btc_price") or 0.0)
+    if price_f > 0 and cached_px > 0:
+        bench_eq = bench_eq * (price_f / cached_px)
+
+    if "benchmark_btc_equity" in port_kpis or (price_f > 0 and cached_px > 0):
+        alpha_usd = total_equity - bench_eq
+        alpha_pct = ((total_equity - bench_eq) / bench_eq) * 100.0 if bench_eq > 0 else 0.0
+    else:
+        alpha_usd = float(port_kpis.get("alpha_usd") or 0.0)
+        alpha_pct = float(port_kpis.get("alpha_pct") or 0.0)
+
+    pnl_diff = total_equity - INITIAL_CAPITAL_USD
+    pnl_pct = (pnl_diff / INITIAL_CAPITAL_USD) * 100.0
+    return {
+        "cash_balance": cash_bal, "btc_balance": btc_bal, "btc_val": btc_val,
+        "total_equity": total_equity, "pnl_diff": pnl_diff, "pnl_pct": pnl_pct,
+        "realized_pnl": float(port_kpis.get("realized_pnl_usd") or 0.0),
+        "bench_eq": bench_eq, "alpha_usd": alpha_usd, "alpha_pct": alpha_pct,
+        "total_trades": int(port_kpis.get("total_trades") or 0),
     }
 
 
@@ -1281,7 +1302,7 @@ with st.container(border=True):
 
 st.divider()
 
-# Native 4-Tab Recruiter-Friendly Dashboard
+# 4-Tab Dashboard
 tab_models, tab_ground_truth, tab_portfolio, tab_agent = st.tabs([
     "Model Evolution & SHAP",
     "Ground Truth (T+1h)",
@@ -1363,33 +1384,6 @@ with tab_models:
                 st.dataframe(pd.DataFrame(feat_rows), use_container_width=True, hide_index=True)
             else:
                 st.info("No feature snapshot records found in recent market ticks.")
-
-        with st.expander("Research Findings, Anti-Leakage Split & Model Governance", expanded=False):
-            st.markdown("#### Active Production Model Pedigree")
-            st.markdown(build_model_pedigree_markdown())
-            st.markdown(
-                """
-                #### Anti-Leakage Chronological Split Boundary
-                ```text
-                CLEAN DATASET (34,990 Total 1-Hour Candles):
-                ├── Range: 2022-07-08 13:00 UTC to 2026-07-06 08:00 UTC
-                └── Note: 1 irregular exchange-halt row (2023-03-24 12:00 UTC) removed
-
-                TRAIN PERIOD (80% Chronological — 27,991 Hours):
-                ├── Start: 2022-07-08 13:00:00 UTC
-                └── End:   2025-09-17 17:00:00 UTC (No future market data visible to model)
-
-                PURGE BUFFER (1-Hour Causality Guard — 1 Hour):
-                └── Excluded: 2025-09-17 18:00:00 UTC (Prevents T+1h target leakage across boundary)
-
-                OUT-OF-SAMPLE TEST PERIOD (20% Holdout — 6,998 Hours):
-                ├── Start: 2025-09-17 19:00:00 UTC
-                └── End:   2026-07-06 08:00:00 UTC (Pure out-of-sample forward evaluation)
-                ```
-
-                *Note: Simulated paper-trading performance demonstrates execution accounting and fee-hurdle discipline.*
-                """
-            )
 
 # Tab 2: Ground Truth (T+1h)
 with tab_ground_truth:
@@ -1538,29 +1532,23 @@ with tab_portfolio:
 
         p1, p2, p3, p4 = st.columns(4)
         if has_port_kpis:
-            realized_pnl = float(port_kpis.get("realized_pnl_usd") or 0.0)
-            cash_balance = float(port_kpis.get("cash_balance") or 0.0)
-            btc_balance = float(port_kpis.get("btc_balance") or 0.0)
-            btc_val = btc_balance * (current_price or 0.0)
-            total_equity = (cash_balance + btc_val) if (btc_balance > 0 and current_price) else float(port_kpis["total_equity_usd"])
-            pnl_diff = total_equity - INITIAL_CAPITAL_USD
-            pnl_pct = (pnl_diff / INITIAL_CAPITAL_USD) * 100.0
+            pk = _compute_live_portfolio_kpis(port_kpis, current_price)
             with p1:
-                st.metric("Total Account Equity", f"${total_equity:,.2f}", f"{format_signed_usd(pnl_diff)} ({pnl_pct:+.2f}%)", help="Current total portfolio value (Liquid Cash + Mark-to-Market Bitcoin).")
+                st.metric("Total Account Equity", f"${pk['total_equity']:,.2f}", f"{format_signed_usd(pk['pnl_diff'])} ({pk['pnl_pct']:+.2f}%)", help="Current total portfolio value (Liquid Cash + Mark-to-Market Bitcoin).")
             with p2:
-                st.metric("Net Realized PnL", f"{format_signed_usd(realized_pnl)}", f"After {ROUND_TRIP_FRICTION_PCT:.2f}% Fee Friction", help="Net profit or loss after subtracting exchange fees and execution slippage.")
+                st.metric("Alpha vs. BTC Hold", f"{format_signed_usd(pk['alpha_usd'])}", f"{pk['alpha_pct']:+.2f}% vs ${pk['bench_eq']:,.0f} BTC Hold", help="Strategy equity relative to holding $10,000 BTC buy-and-hold over the same live period.")
             with p3:
-                st.metric("Available Cash", f"${cash_balance:,.2f}", "USDT Liquid Reserve", help="Liquid virtual capital available to open new trading positions.")
+                st.metric("Net Realized PnL", f"{format_signed_usd(pk['realized_pnl'])}", f"{pk['total_trades']} trades · {ROUND_TRIP_FRICTION_PCT:.2f}% hurdle", help="Net realized profit or loss after subtracting exchange fees and execution slippage.")
             with p4:
-                st.metric("Bitcoin Held", f"{btc_balance:.4f} BTC", f"${btc_val:,.2f} Value", help="Current spot Bitcoin position in the simulated portfolio.")
-            if int(port_kpis.get("total_trades") or 0) == 0:
-                st.caption(f"0 executed trades recorded: live ML predicted returns have remained below the {MIN_HURDLE_PCT:.2f}% round-trip friction hurdle, keeping 100% of capital in cash.")
+                st.metric("Cash / BTC Reserve", f"${pk['cash_balance']:,.2f}", f"{pk['btc_balance']:.4f} BTC (${pk['btc_val']:,.2f})", help="Liquid USDT reserve and current spot Bitcoin position.")
+            if pk["total_trades"] == 0:
+                st.caption(f"0 executed trades recorded: live ML predicted returns remained below the {MIN_HURDLE_PCT:.2f}% round-trip friction hurdle, keeping 100% of capital in cash (${pk['bench_eq']:,.2f} BTC buy-and-hold benchmark).")
         else:
             for col, title, hlp in [
                 (p1, "Total Account Equity", "Current total portfolio value (Liquid Cash + Mark-to-Market Bitcoin)."),
-                (p2, "Net Realized PnL", "Net profit or loss after subtracting exchange fees and execution slippage."),
-                (p3, "Available Cash", "Liquid virtual capital available to open new trading positions."),
-                (p4, "Bitcoin Held", "Current spot Bitcoin position in the simulated portfolio."),
+                (p2, "Alpha vs. BTC Hold", "Strategy equity relative to holding $10,000 BTC buy-and-hold over the same live period."),
+                (p3, "Net Realized PnL", "Net realized profit or loss after subtracting exchange fees and execution slippage."),
+                (p4, "Cash / BTC Reserve", "Liquid USDT reserve and current spot Bitcoin position."),
             ]:
                 with col:
                     st.metric(title, "Unavailable", "Awaiting DB data", help=hlp)
@@ -1619,10 +1607,7 @@ with tab_agent:
     with st.container(border=True):
         st.markdown('<span class="section-badge">Section 4 · Agentic Reasoning & MCP</span>', unsafe_allow_html=True)
         st.subheader("Why Did the AI Make This Prediction? (Multi-Agent Council & RAG Memory)")
-        st.caption(
-            "Experimental multi-agent explanation and risk governance layer built on top of deterministic risk rules and fee hurdles: "
-            "Machine learning models predict price moves, while independent agents evaluate market risk, fee hurdles, and past error memory before executing."
-        )
+        st.caption("Live derivatives pulse, multi-model consensus, ChromaDB error memory, and LangGraph risk verdict.")
 
         # Live MCP Derivatives Pulse and Model Consensus cards (cached 5m; honest unavailable fallback)
         try:
@@ -1700,7 +1685,8 @@ with tab_agent:
                     st.caption(f"Top-3 Retrieved Historical Outcomes for Active Regime (`{rag_query}`):")
                     if retrieved_memories:
                         for m in retrieved_memories:
-                            doc_text = html.escape(str(m.get("document", "")))
+                            # Escape '$' as HTML entity so paired prices do not trigger Streamlit KaTeX math italics.
+                            doc_text = html.escape(str(m.get("document", ""))).replace("$", "&#36;")
                             st.markdown(f"- <span style='font-size: 0.8rem; font-family: monospace; color: #C9D1D9;'>{doc_text}</span>", unsafe_allow_html=True)
                     else:
                         st.caption("No episodic outcome memories matching query.")
@@ -1768,40 +1754,3 @@ with tab_agent:
                 if st.button("Reset to Latest Hourly Audit", use_container_width=True):
                     st.session_state.pop("council_state", None)
                     st.rerun()
-
-        # 4-Agent Architecture Breakdown for Recruiters / Technical Interviews
-        st.markdown("##### Multi-Agent Responsibilities (LangGraph Architecture)")
-        ag1, ag2, ag3, ag4 = st.columns(4)
-        with ag1:
-            with st.container(border=True):
-                st.markdown(
-                    "**1. Strategist Agent**  \n"
-                    "*Role:* Evaluates multi-model signals (XGBoost v1/v2 & LightGBM v3). Proposes a trade ONLY when expected move exceeds the exchange fee hurdle."
-                )
-        with ag2:
-            with st.container(border=True):
-                st.markdown(
-                    "**2. Risk Critic Agent**  \n"
-                    "*Role:* Evaluates volatility spread, range expansion, and liquidation risk. Has absolute veto power over the Strategist during choppy or adverse market regimes."
-                )
-        with ag3:
-            with st.container(border=True):
-                st.markdown(
-                    "**3. ChromaDB RAG Memory**  \n"
-                    "*Role:* Episodic vector memory. Embeds past market hours and retrieves historical mispredictions to stop the council from repeating past false-breakout mistakes."
-                )
-        with ag4:
-            with st.container(border=True):
-                st.markdown(
-                    "**4. Execution Agent**  \n"
-                    f"*Role:* Deterministic accounting. Deducts exchange taker fees and slippage ({ROUND_TRIP_FRICTION_PCT:.2f}% round-trip friction), managing cash and BTC balances in the paper portfolio."
-                )
-
-        with st.expander("Technical Interview Notes: Why Machine Learning Alone Is Not Enough In Quant Trading", expanded=False):
-            st.markdown(
-                f"""
-                - **The Fee Hurdle Reality:** On 1-hour Bitcoin candles, standard binary prediction accuracy of ~53% is statistically significant (baseline random walk is 50%). However, Binance charges maker/taker fees (~{ROUND_TRIP_FRICTION_PCT:.2f}% round-trip friction with slippage). Trading every hour on slight edges results in negative PnL due to fee drag.
-                - **Why LangGraph Multi-Agent Architecture Was Chosen:** Pure ML outputs raw numbers. The LangGraph council separates *signal generation* (XGBoost/LightGBM) from *capital preservation* (Risk Critic). If the market is in sideways chop, the Risk Critic forces a `HOLD`, saving capital.
-                - **Episodic RAG Retrieval:** By vectorizing past hourly features into ChromaDB, the council checks: *"Did we previously lose money under this exact volatility and order-flow profile?"* If yes, the council reduces conviction or rejects the trade.
-                """
-            )
