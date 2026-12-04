@@ -6,7 +6,7 @@ Across **34,990 hours** of Binance market data under a strict leak-free chronolo
 [![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://mudra-trading.streamlit.app)
 [![CI/CD Pipeline](https://github.com/MohitSingh-2335/Mudra/actions/workflows/ci.yml/badge.svg)](https://github.com/MohitSingh-2335/Mudra/actions/workflows/ci.yml)
 [![Hourly Worker](https://github.com/MohitSingh-2335/Mudra/actions/workflows/hourly_worker.yml/badge.svg)](https://github.com/MohitSingh-2335/Mudra/actions/workflows/hourly_worker.yml)
-[![Tests Passing](https://img.shields.io/badge/pytest-100%20passed-00C087?logo=pytest&logoColor=white)](https://github.com/MohitSingh-2335/Mudra)
+[![Tests Passing](https://img.shields.io/badge/pytest-101%20passed-00C087?logo=pytest&logoColor=white)](https://github.com/MohitSingh-2335/Mudra)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-8A2BE2)](https://langchain-ai.github.io/langgraph/)
 [![PostgreSQL](https://img.shields.io/badge/Database-Neon%20PostgreSQL-00E599?logo=postgresql&logoColor=white)](https://neon.tech/)
@@ -101,7 +101,7 @@ git clone https://github.com/MohitSingh-2335/Mudra.git
 cd Mudra
 
 pip install -r requirements.txt
-pytest tests/ -q                     # 100 passed (causality, SHA-256, engine, DB, AI layers)
+pytest tests/ -q                     # 101 passed (causality, SHA-256, engine, DB, AI layers)
 streamlit run app.py                 # Dashboard at http://localhost:8501
 uvicorn src.api:app --port 8000      # FastAPI service (/health, /predict, /explain, /analyze, /agents/trade)
 python scripts/run_hourly_worker.py  # Single ingestion, M1/M2/M3 inference, T+1h reconciliation & audit cycle
@@ -118,7 +118,7 @@ Mudra/
 ├── src/                    # engine.py, feature_engineering.py, data_preprocessing.py, database.py,
 │                           # model_loader.py, explainability.py, backtesting.py, api.py, mcp_server.py
 │   └── ai/                 # 4-layer agent stack: llm.py, mcp_client.py, rag.py, workflow.py
-└── tests/                  # 100 automated unit & integration tests (pytest)
+└── tests/                  # 101 automated unit & integration tests (pytest)
 ```
 
 ---
