@@ -240,3 +240,26 @@ def test_compute_live_portfolio_kpis_alpha_and_mark_to_market():
     assert k2["alpha_usd"] == pytest.approx(-500.0)
     assert k2["total_trades"] == 4
 
+
+def test_render_postmortem_html_table_wraps_full_diagnosis(monkeypatch):
+    rendered = []
+    monkeypatch.setattr(app.st, "markdown", lambda body, **kw: rendered.append((body, kw)))
+    long_diag = (
+        "The model relied on taker_buy_ratio ($59,643.84 -> $60,026.04) while failing to weight the "
+        "-381.41 Price Change and return_mean_6h that signaled sustained selling pressure across multiple candles."
+    )
+    app.render_postmortem_html_table([{
+        "Model": "xgb_onnx_v1.0.0",
+        "Root Cause": "MOMENTUM_UNDERESTIMATED",
+        "Top TreeSHAP Drivers": "taker_buy_ratio (+0.120), Price Change (-0.085)",
+        "Gemini Diagnosis": long_diag + " <script>alert(1)</script>",
+    }])
+    assert len(rendered) == 1
+    body, kw = rendered[0]
+    assert kw.get("unsafe_allow_html") is True
+    assert "white-space: normal !important" in body
+    assert "word-wrap: break-word !important" in body
+    assert "&#36;59,643.84 -&gt; &#36;60,026.04" in body
+    assert "sustained selling pressure across multiple candles." in body
+    assert "<script>" not in body and "&lt;script&gt;" in body
+
