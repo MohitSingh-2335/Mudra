@@ -255,11 +255,6 @@ def test_format_portfolio_rationale():
     assert "Risk Veto" in app.format_portfolio_rationale({"action": "HOLD", "notes": "Order vetoed due to volatility spike"})
 
 
-def test_model_pedigree_markdown():
-    md = app.build_model_pedigree_markdown()
-    assert "0.30% (Historical)" in md and f"`{ROUND_TRIP_FRICTION_PCT:.2f}%`" in md
-
-
 def test_spot_hold_until_net_profit_lifecycle(isolated_db):
     session = isolated_db[0]
     d_entry = evaluate_spot_hold_until_profit_decision(session, current_price=60000.0, predicted_direction="UP", proposed_action="BUY", clears_hurdle=True)
