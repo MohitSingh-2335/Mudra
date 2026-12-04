@@ -213,3 +213,30 @@ def test_app_generate_registered_model_forecast_asymmetric_schemas():
     asym_res = app.generate_registered_model_forecast(live_df, "xgb_v4.0.0", asym_spec, precomputed_features={"f_clf": 1.0, "f_reg": 2.0}, is_stale=False)
     assert asym_res is not None and asym_res["direction_label"] == "UP" and asym_res["prob_up"] == pytest.approx(70.0)
 
+
+def test_compute_live_portfolio_kpis_alpha_and_mark_to_market():
+    # Cash-preservation case when BTC drops relative to $10,000 initial baseline
+    cash_only = {
+        "cash_balance": 10000.0, "btc_balance": 0.0, "total_equity_usd": 10000.0,
+        "benchmark_btc_equity": 6209.09, "current_btc_price": 52000.0,
+        "realized_pnl_usd": 0.0, "total_trades": 0,
+    }
+    k1 = app._compute_live_portfolio_kpis(cash_only, current_price=52000.0)
+    assert k1["total_equity"] == pytest.approx(10000.0)
+    assert k1["bench_eq"] == pytest.approx(6209.09)
+    assert k1["alpha_usd"] == pytest.approx(3790.91)
+    assert k1["alpha_pct"] == pytest.approx(61.054, abs=0.01)
+
+    # Mark-to-market scaling when holding BTC and live price moves after cached DB read
+    active_pos = {
+        "cash_balance": 5000.0, "btc_balance": 0.1, "total_equity_usd": 10000.0,
+        "benchmark_btc_equity": 10000.0, "current_btc_price": 50000.0,
+        "realized_pnl_usd": 125.0, "total_trades": 4,
+    }
+    k2 = app._compute_live_portfolio_kpis(active_pos, current_price=55000.0)
+    assert k2["btc_val"] == pytest.approx(5500.0)
+    assert k2["total_equity"] == pytest.approx(10500.0)
+    assert k2["bench_eq"] == pytest.approx(11000.0)
+    assert k2["alpha_usd"] == pytest.approx(-500.0)
+    assert k2["total_trades"] == 4
+
