@@ -962,6 +962,43 @@ def render_ground_truth_html_table(df_subset: pd.DataFrame) -> None:
     st.markdown(full_table_html, unsafe_allow_html=True)
 
 
+def _escape_html_text(text: Any) -> str:
+    # Escape HTML entities and '$' so paired dollar amounts never trigger Streamlit KaTeX italics.
+    return html.escape(str(text)).replace("$", "&#36;")
+
+
+def render_postmortem_html_table(pm_rows: List[Dict[str, Any]]) -> None:
+    # Render post-mortem drivers and full multi-sentence Gemini diagnoses without dataframe clipping.
+    if not pm_rows:
+        return
+    rows_html = []
+    wrap_style = "padding: 10px 12px; white-space: normal !important; word-wrap: break-word !important; overflow-wrap: break-word !important; line-height: 1.45; vertical-align: top;"
+    for idx, row in enumerate(pm_rows):
+        bg_color = "#0D1117" if idx % 2 == 0 else "#111620"
+        rows_html.append(
+            f'<tr style="background: {bg_color}; border-bottom: 1px solid #21262D;">'
+            f'<td style="padding: 10px 12px; white-space: nowrap; font-weight: 600; font-size: 0.8rem; color: #58A6FF; vertical-align: top;">{_escape_html_text(row.get("Model", "—"))}</td>'
+            f'<td style="padding: 10px 12px; white-space: nowrap; font-family: monospace; font-size: 0.78rem; color: #F7931A; vertical-align: top;">{_escape_html_text(row.get("Root Cause", "N/A"))}</td>'
+            f'<td style="{wrap_style} min-width: 220px; font-family: monospace; font-size: 0.78rem; color: #C9D1D9;">{_escape_html_text(row.get("Top TreeSHAP Drivers", "N/A"))}</td>'
+            f'<td style="{wrap_style} min-width: 360px; width: 100%; font-size: 0.82rem; color: #E6EDF3;">{_escape_html_text(row.get("Gemini Diagnosis", "N/A"))}</td>'
+            f'</tr>'
+        )
+    th_base = "padding: 8px 12px; color: #8B949E; font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; white-space: nowrap;"
+    table_html = (
+        '<div style="overflow-x: auto; border: 1px solid #30363D; border-radius: 8px; background: #0D1117; margin-bottom: 12px;">\n'
+        '  <table style="width: 100%; border-collapse: collapse; font-family: -apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, sans-serif; font-size: 0.82rem; text-align: left;">\n'
+        '    <thead><tr style="background: #161B22; border-bottom: 2px solid #30363D;">'
+        f'<th style="{th_base}">Model</th>'
+        f'<th style="{th_base}">Root Cause</th>'
+        f'<th style="{th_base}">Top TreeSHAP Drivers</th>'
+        f'<th style="{th_base} min-width: 360px;">Gemini Diagnosis (Full)</th>'
+        '</tr></thead>\n'
+        f'    <tbody>{"".join(rows_html)}</tbody>\n'
+        '  </table>\n</div>'
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
+
+
 # ---------------------------------------------------------------------------
 # 3. DATA FETCHING (NEON POSTGRESQL & BINANCE VISION)
 # ---------------------------------------------------------------------------
@@ -1502,7 +1539,7 @@ with tab_ground_truth:
                                     "Top TreeSHAP Drivers": drv_str,
                                     "Gemini Diagnosis": diag_info.get("diagnosis_summary", "N/A"),
                                 })
-                            st.dataframe(pd.DataFrame(pm_rows), use_container_width=True, hide_index=True)
+                            render_postmortem_html_table(pm_rows)
                         elif pm.get("error_detail"):
                             st.caption(f"Detail: {pm['error_detail']}")
                 else:
@@ -1685,8 +1722,7 @@ with tab_agent:
                     st.caption(f"Top-3 Retrieved Historical Outcomes for Active Regime (`{rag_query}`):")
                     if retrieved_memories:
                         for m in retrieved_memories:
-                            # Escape '$' as HTML entity so paired prices do not trigger Streamlit KaTeX math italics.
-                            doc_text = html.escape(str(m.get("document", ""))).replace("$", "&#36;")
+                            doc_text = _escape_html_text(m.get("document", ""))
                             st.markdown(f"- <span style='font-size: 0.8rem; font-family: monospace; color: #C9D1D9;'>{doc_text}</span>", unsafe_allow_html=True)
                     else:
                         st.caption("No episodic outcome memories matching query.")
