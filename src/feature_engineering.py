@@ -1,4 +1,5 @@
 from pathlib import Path
+import math
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
@@ -8,6 +9,78 @@ from config import BTCUSDT_1H_CSV, CLASSIFIER_FEATURES, FEATURED_BTC_DATA_PATH, 
 
 CANONICAL_EVAL_START_TS = "2025-09-17T19:00:00Z"
 TARGET_COLUMNS = ("Target_Close", "Target_Return", "Target_Movement")
+ORDER_FLOW_RAW_COLUMNS = ("taker_buy_ratio", "taker_buy_base_volume", "number_of_trades")
+ORDER_FLOW_DERIVED_FEATURES = (
+    "taker_buy_ratio",
+    "taker_buy_ratio_mean_6h",
+    "taker_buy_base_volume",
+    "number_of_trades",
+    "trades_mean_6h",
+    "taker_log_z24",
+    "trades_log_z24",
+)
+
+
+class OrderFlowDataUnavailableError(ValueError):
+    """Raised when required order-flow features cannot be computed from genuine observations."""
+
+    def __init__(self, missing_features: List[str], message: Optional[str] = None):
+        self.missing_features = list(missing_features)
+        super().__init__(
+            message or f"Required order-flow features unavailable: {self.missing_features}"
+        )
+
+
+def is_valid_order_flow_ratio(val: Any) -> bool:
+    """Returns True only for finite numeric ratios in [0.0, 1.0], excluding booleans and missing values."""
+    if val is None or isinstance(val, (bool, np.bool_)):
+        return False
+    try:
+        fval = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(fval) and 0.0 <= fval <= 1.0
+
+
+def missing_required_features(features: Dict[str, Any], required_features: Iterable[str]) -> List[str]:
+    """Lists required features that are absent, boolean, non-numeric, or non-finite."""
+    missing: List[str] = []
+    for col in required_features:
+        val = features.get(col)
+        if val is None or isinstance(val, (bool, np.bool_)):
+            missing.append(col)
+            continue
+        try:
+            fval = float(val)
+        except (TypeError, ValueError, OverflowError):
+            missing.append(col)
+            continue
+        if not math.isfinite(fval):
+            missing.append(col)
+    return missing
+
+
+def _clean_order_flow_series(
+    df: pd.DataFrame,
+    col: str,
+    min_val: float = 0.0,
+    max_val: Optional[float] = None,
+    require_integer: bool = False,
+) -> pd.Series:
+    """Coerces order-flow observations to floats, turning missing/invalid entries into NaN while keeping valid zeros."""
+    if col not in df.columns:
+        return pd.Series(np.nan, index=df.index, dtype=float)
+    raw = df[col]
+    bool_mask = raw.map(lambda v: isinstance(v, (bool, np.bool_)))
+    vals = pd.to_numeric(raw, errors="coerce").astype(float)
+    vals = vals.where(~bool_mask, np.nan)
+    vals = vals.replace([np.inf, -np.inf], np.nan)
+    invalid = vals < min_val
+    if max_val is not None:
+        invalid = invalid | (vals > max_val)
+    if require_integer:
+        invalid = invalid | (vals.notna() & (np.floor(vals) != vals))
+    return vals.where(~invalid, np.nan)
 
 
 def resolve_eval_start_ts(
@@ -375,15 +448,18 @@ def create_features(df: pd.DataFrame, drop_na: bool = True, is_training: bool = 
     df["volume_lag_1"] = df["volume"].shift(1)
     df["price_volatility_interaction"] = df["close"] * df["Volatility"]
 
-    has_taker = "taker_buy_ratio" in df.columns and df["taker_buy_ratio"].notna().any()
-    df["taker_buy_ratio"] = pd.to_numeric(df["taker_buy_ratio"], errors="coerce").fillna(0.5) if has_taker else 0.5
-    df["taker_buy_ratio_mean_6h"] = df["taker_buy_ratio"].rolling(6).mean().fillna(0.5) if has_taker else 0.5
-    if "taker_buy_base_volume" not in df.columns:
-        df["taker_buy_base_volume"] = 0.0
+    # Clean order-flow inputs without fabricating neutral ratios, zero volumes, or zero trade counts
+    df["taker_buy_ratio"] = _clean_order_flow_series(df, "taker_buy_ratio", min_val=0.0, max_val=1.0)
+    df["taker_buy_ratio_mean_6h"] = df["taker_buy_ratio"].rolling(6).mean()
 
-    has_trades = "number_of_trades" in df.columns and df["number_of_trades"].notna().any()
-    df["number_of_trades"] = pd.to_numeric(df["number_of_trades"], errors="coerce").fillna(0.0) if has_trades else 0.0
-    df["trades_mean_6h"] = df["number_of_trades"].rolling(6).mean().fillna(0.0) if has_trades else 0.0
+    df["taker_buy_base_volume"] = _clean_order_flow_series(df, "taker_buy_base_volume", min_val=0.0)
+    if "volume" in df.columns:
+        vol_num = pd.to_numeric(df["volume"], errors="coerce").astype(float).replace([np.inf, -np.inf], np.nan)
+        impossible_tbv = vol_num.notna() & (vol_num >= 0.0) & df["taker_buy_base_volume"].notna() & (df["taker_buy_base_volume"] > vol_num + 1e-6)
+        df["taker_buy_base_volume"] = df["taker_buy_base_volume"].where(~impossible_tbv, np.nan)
+
+    df["number_of_trades"] = _clean_order_flow_series(df, "number_of_trades", min_val=0.0, require_integer=True)
+    df["trades_mean_6h"] = df["number_of_trades"].rolling(6).mean()
 
     if "fng_value" not in df.columns:
         df["fng_value"] = 50.0
@@ -416,7 +492,9 @@ def create_features(df: pd.DataFrame, drop_na: bool = True, is_training: bool = 
 
     for raw_c, new_pref in (("volume", "vol"), ("taker_buy_base_volume", "taker"), ("number_of_trades", "trades")):
         log_v = np.log1p(df[raw_c])
-        df[f"{new_pref}_log_z24"] = ((log_v - log_v.rolling(24).mean()) / (log_v.rolling(24).std() + 1e-8)).fillna(0.0)
+        zscore = (log_v - log_v.rolling(24).mean()) / (log_v.rolling(24).std() + 1e-8)
+        # Preserve NaN when any candle in the 24h order-flow window is missing or invalid
+        df[f"{new_pref}_log_z24"] = zscore.fillna(0.0) if raw_c == "volume" else zscore
     df["volume_ratio_6h_24h"] = (df["volume"].rolling(6).mean() / (df["volume"].rolling(24).mean() + 1e-8)).fillna(1.0)
 
     df = df.replace([np.inf, -np.inf], np.nan)
@@ -428,7 +506,7 @@ def create_features(df: pd.DataFrame, drop_na: bool = True, is_training: bool = 
     return df
 
 
-def extract_features_for_inference(df: pd.DataFrame) -> dict:
+def extract_features_for_inference(df: pd.DataFrame, allow_missing_order_flow: bool = False) -> dict:
     """Extracts features from latest closed candle for live inference."""
     if df is None or not isinstance(df, pd.DataFrame) or df.empty:
         raise ValueError("Market candle sequence cannot be empty.")
@@ -441,12 +519,24 @@ def extract_features_for_inference(df: pd.DataFrame) -> dict:
     featured_df = create_features(df, drop_na=False, is_training=False)
     latest = featured_df.iloc[-1]
 
+    missing_order_flow = [col for col in ORDER_FLOW_DERIVED_FEATURES if pd.isna(latest.get(col))]
     all_required = sorted(set(REGRESSOR_FEATURES + CLASSIFIER_FEATURES))
     nan_features = [col for col in all_required if pd.isna(latest.get(col))]
-    if nan_features:
-        raise ValueError(f"Feature parity violation: NaNs encountered in computed features: {nan_features}")
+    nan_core = [col for col in nan_features if col not in ORDER_FLOW_DERIVED_FEATURES]
+    nan_of_required = [col for col in nan_features if col in ORDER_FLOW_DERIVED_FEATURES]
+    if nan_core:
+        raise ValueError(f"Feature parity violation: NaNs encountered in computed features: {nan_core}")
+    if nan_of_required and not allow_missing_order_flow:
+        raise OrderFlowDataUnavailableError(
+            nan_of_required,
+            f"Order-flow features unavailable for inference: {nan_of_required}",
+        )
 
-    out: dict = {col: (int(latest[col]) if col in {"hour", "dayofweek", "day"} else float(latest[col])) for col in all_required}
+    out: dict = {
+        col: (int(latest[col]) if col in {"hour", "dayofweek", "day"} else float(latest[col]))
+        for col in all_required
+        if pd.notna(latest.get(col))
+    }
     for col in featured_df.columns:
         if col not in out and pd.notna(latest[col]):
             val = latest[col]
@@ -460,18 +550,42 @@ def extract_features_for_inference(df: pd.DataFrame) -> dict:
 
     if "timestamp" in latest and pd.notna(latest["timestamp"]):
         out["timestamp"] = pd.to_datetime(latest["timestamp"]).isoformat()
-    out["number_of_trades"] = int(latest["number_of_trades"]) if "number_of_trades" in latest and pd.notna(latest["number_of_trades"]) and latest["number_of_trades"] > 0 else None
+
+    # Keep genuine observed zero distinct from missing None across raw order-flow fields
+    raw_nt = latest.get("number_of_trades")
+    out["number_of_trades"] = int(raw_nt) if pd.notna(raw_nt) and float(raw_nt) >= 0.0 else None
+    raw_tbr = latest.get("taker_buy_ratio")
+    out["taker_buy_ratio"] = float(raw_tbr) if is_valid_order_flow_ratio(raw_tbr) else None
+    raw_tbv = latest.get("taker_buy_base_volume")
+    out["taker_buy_base_volume"] = float(raw_tbv) if pd.notna(raw_tbv) and float(raw_tbv) >= 0.0 else None
+
+    if len(missing_order_flow) == 0:
+        of_status = "AVAILABLE"
+    elif len(missing_order_flow) == len(ORDER_FLOW_DERIVED_FEATURES):
+        of_status = "UNAVAILABLE"
+    else:
+        of_status = "PARTIAL"
 
     spread = float(latest["high"] - latest["low"])
     close_price = float(latest["close"])
-    taker_ratio = float(out.get("taker_buy_ratio", 0.50))
-    flow_bias = "Bullish Aggressive Buying (Takers Sweeping Book)" if taker_ratio > 0.55 else ("Bearish Aggressive Selling (Inventory Dumping)" if taker_ratio < 0.45 else "Neutral Balanced Liquidity")
+    taker_ratio = out["taker_buy_ratio"]
+    if taker_ratio is None:
+        flow_bias = "UNAVAILABLE"
+    elif taker_ratio > 0.55:
+        flow_bias = "Bullish Aggressive Buying (Takers Sweeping Book)"
+    elif taker_ratio < 0.45:
+        flow_bias = "Bearish Aggressive Selling (Inventory Dumping)"
+    else:
+        flow_bias = "Neutral Balanced Liquidity"
 
     out.update({
         "close_price": close_price,
         "high_low_spread_usd": round(spread, 2),
         "volatility_range_pct": round((spread / close_price) * 100.0 if close_price > 0 else 0.0, 3),
         "order_flow_bias": flow_bias,
+        "order_flow_available": len(missing_order_flow) == 0,
+        "order_flow_status": of_status,
+        "missing_order_flow_features": missing_order_flow,
         "rsi_estimate": round(float(out["rsi"]), 1),
         "volume_usd": round(float(latest["volume"]), 2),
     })
