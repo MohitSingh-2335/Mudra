@@ -1,6 +1,6 @@
 import sys
 from pathlib import Path
-from typing import Any, Dict, Union
+from typing import Any, Dict, Optional, Union
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -26,33 +26,69 @@ from config import (
     REGRESSOR_FEATURES,
 )
 from src.data_preprocessing import load_and_clean_data, merge_fear_greed, merge_onchain
-from src.feature_engineering import create_features
+from src.feature_engineering import (
+    chronological_split_with_purge,
+    create_features,
+    filter_valid_precomputed_targets,
+    resolve_eval_start_ts,
+    validate_cv_splits,
+)
 from src.model_loader import save_production_models
 
 
-def _prepare_training_df(data_path: Union[str, Path]) -> pd.DataFrame:
+def _resolve_raw_validation_path(data_path: Union[str, Path], raw_data_path: Optional[Union[str, Path]]) -> Optional[Union[str, Path]]:
+    # Supply raw Binance history automatically only for the canonical featured CSV
+    if raw_data_path is not None:
+        return raw_data_path
+    from config import FEATURED_BTC_DATA_PATH
+    return BTCUSDT_1H_CSV if Path(data_path).resolve() == Path(FEATURED_BTC_DATA_PATH).resolve() else None
+
+
+def _prepare_training_df(
+    data_path: Union[str, Path],
+    raw_data_path: Optional[Union[str, Path]] = None,
+) -> pd.DataFrame:
     df = load_and_clean_data(data_path)
-    if not {"Target_Return", "Target_Movement", "Target_Close"}.issubset(df.columns):
-        df = create_features(merge_onchain(merge_fear_greed(df, "timestamp"), "timestamp"), drop_na=True)
-    return df
+    if {"Target_Return", "Target_Movement", "Target_Close"}.issubset(df.columns):
+        # Validate precomputed targets in memory without rewriting historical CSV files
+        df, _ = filter_valid_precomputed_targets(
+            df,
+            raw_data_path=_resolve_raw_validation_path(data_path, raw_data_path),
+            horizon_hours=1,
+        )
+        return df
+    return create_features(merge_onchain(merge_fear_greed(df, "timestamp"), "timestamp"), drop_na=True, is_training=True)
 
 
-def train_and_save_models(data_path: Union[str, Path] = BTCUSDT_1H_CSV, models_dir: Union[str, Path] = MODELS_DIR) -> Dict[str, Any]:
-    """Trains baseline XGBoost regressor and classifier chronologically and updates manifest digests."""
+def train_and_save_models(
+    data_path: Union[str, Path] = BTCUSDT_1H_CSV,
+    models_dir: Union[str, Path] = MODELS_DIR,
+    eval_start_ts: Optional[Union[str, pd.Timestamp]] = None,
+    raw_data_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Trains baseline XGBoost models with a 1-hour boundary purge and updates artifacts/manifest.
+
+    WARNING: Executing this function overwrites best_classifier_model.pkl,
+    best_regressor_model.pkl, and model_manifest.json. Existing historical
+    artifacts predate this purged split implementation.
+    """
     Path(models_dir).mkdir(parents=True, exist_ok=True)
     mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
     mlflow.set_experiment(MLFLOW_EXPERIMENT_NAME)
 
-    df = _prepare_training_df(data_path)
-    split = int(len(df) * 0.8)
-    X1_tr, X1_te, y1_tr = df[REGRESSOR_FEATURES].iloc[:split], df[REGRESSOR_FEATURES].iloc[split:], df["Target_Return"].iloc[:split]
-    X2_tr, X2_te, y2_tr, y2_te = df[CLASSIFIER_FEATURES].iloc[:split], df[CLASSIFIER_FEATURES].iloc[split:], df["Target_Movement"].iloc[:split], df["Target_Movement"].iloc[split:]
+    df = _prepare_training_df(data_path, raw_data_path=raw_data_path)
+    boundary_ts = resolve_eval_start_ts(data_path, eval_start_ts)
+    train_df, _, test_df, _ = chronological_split_with_purge(
+        df, split_ratio=0.8, purge_hours=1, horizon_hours=1, eval_start_ts=boundary_ts, min_samples_per_split=10
+    )
+    X1_tr, X1_te, y1_tr = train_df[REGRESSOR_FEATURES], test_df[REGRESSOR_FEATURES], train_df["Target_Return"]
+    X2_tr, X2_te, y2_tr, y2_te = train_df[CLASSIFIER_FEATURES], test_df[CLASSIFIER_FEATURES], train_df["Target_Movement"], test_df["Target_Movement"]
 
     with mlflow.start_run(run_name="xgboost_regressor_baseline"):
         reg_params = {"n_estimators": 100, "learning_rate": 0.05, "max_depth": 5, "tree_method": "hist", "device": "cpu", "random_state": 42}
         mlflow.log_params(reg_params)
         xgbr = XGBRegressor(**reg_params).fit(X1_tr, y1_tr)
-        close_te, act_te = df["close"].iloc[split:], df["Target_Close"].iloc[split:]
+        close_te, act_te = test_df["close"], test_df["Target_Close"]
         reg_rmse = float(np.sqrt(mean_squared_error(act_te, close_te * (1 + xgbr.predict(X1_te)))))
         base_rmse = float(np.sqrt(mean_squared_error(act_te, close_te)))
         mlflow.log_metrics({"test_rmse_price": reg_rmse, "naive_baseline_rmse": base_rmse, "rmse_diff": base_rmse - reg_rmse})
@@ -69,7 +105,7 @@ def train_and_save_models(data_path: Union[str, Path] = BTCUSDT_1H_CSV, models_d
 
     save_production_models(
         xgbc, xgbr, CLASSIFIER_FEATURES, ACTIVE_MODEL_VERSION,
-        holdout_df=df.iloc[split:],
+        holdout_df=test_df,
         metrics={"test_rmse_price": round(reg_rmse, 2), "test_accuracy": round(clf_acc, 4)},
         regressor_features=REGRESSOR_FEATURES,
     )
@@ -95,52 +131,87 @@ def _suggest_xgb_params(trial: optuna.Trial) -> dict:
     }
 
 
-def objective_regressor(trial: optuna.Trial, X: pd.DataFrame, y: pd.Series, close: pd.Series, target_close: pd.Series) -> float:
+def objective_regressor(
+    trial: optuna.Trial,
+    X: pd.DataFrame,
+    y: pd.Series,
+    close: pd.Series,
+    target_close: pd.Series,
+    timestamps: Optional[pd.Series] = None,
+) -> float:
+    # Gap=1 skips one 1-hour boundary row so fold training labels end before validation features
+    if timestamps is None:
+        raise ValueError("timestamps are required to validate purged CV folds in objective_regressor.")
     params = _suggest_xgb_params(trial)
+    splits = list(TimeSeriesSplit(n_splits=5, gap=1).split(X))
+    validate_cv_splits(timestamps, splits, horizon_hours=1)
     rmses = []
-    for tr, val in TimeSeriesSplit(n_splits=5).split(X):
+    for tr, val in splits:
         model = XGBRegressor(**params).fit(X.iloc[tr], y.iloc[tr])
         rmses.append(float(np.sqrt(mean_squared_error(target_close.iloc[val], close.iloc[val] * (1.0 + model.predict(X.iloc[val]))))))
     return float(np.mean(rmses))
 
 
-def objective_classifier(trial: optuna.Trial, X: pd.DataFrame, y: pd.Series) -> float:
+def objective_classifier(
+    trial: optuna.Trial,
+    X: pd.DataFrame,
+    y: pd.Series,
+    timestamps: Optional[pd.Series] = None,
+) -> float:
+    # Gap=1 skips one 1-hour boundary row so fold training labels end before validation features
+    if timestamps is None:
+        raise ValueError("timestamps are required to validate purged CV folds in objective_classifier.")
     params = _suggest_xgb_params(trial)
+    splits = list(TimeSeriesSplit(n_splits=5, gap=1).split(X))
+    validate_cv_splits(timestamps, splits, horizon_hours=1)
     accs = []
-    for tr, val in TimeSeriesSplit(n_splits=5).split(X):
+    for tr, val in splits:
         model = XGBClassifier(**params).fit(X.iloc[tr], y.iloc[tr])
         accs.append(float(accuracy_score(y.iloc[val], model.predict(X.iloc[val]))))
     return float(np.mean(accs))
 
 
-def run_tuning(data_path: Union[str, Path] = BTCUSDT_1H_CSV, n_trials: int = 50) -> Dict[str, Any]:
-    """Runs Optuna time-series CV hyperparameter search and updates verified artifacts/manifest."""
-    df = _prepare_training_df(data_path)
-    optuna.logging.set_verbosity(optuna.logging.WARNING)
-    split = int(len(df) * 0.8)
+def run_tuning(
+    data_path: Union[str, Path] = BTCUSDT_1H_CSV,
+    n_trials: int = 50,
+    eval_start_ts: Optional[Union[str, pd.Timestamp]] = None,
+    raw_data_path: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """Runs Optuna purged time-series CV tuning inside training split and updates artifacts/manifest.
 
-    X1_tr, X1_te = df[REGRESSOR_FEATURES].iloc[:split], df[REGRESSOR_FEATURES].iloc[split:]
-    y1_tr = df["Target_Return"].iloc[:split]
-    c_tr, c_te = df["close"].iloc[:split], df["close"].iloc[split:]
-    tc_tr, tc_te = df["Target_Close"].iloc[:split], df["Target_Close"].iloc[split:]
+    WARNING: Executing this function overwrites best_classifier_model.pkl,
+    best_regressor_model.pkl, and model_manifest.json. Existing historical
+    artifacts predate this purged split implementation.
+    """
+    df = _prepare_training_df(data_path, raw_data_path=raw_data_path)
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    boundary_ts = resolve_eval_start_ts(data_path, eval_start_ts)
+    train_df, _, test_df, _ = chronological_split_with_purge(
+        df, split_ratio=0.8, purge_hours=1, horizon_hours=1, eval_start_ts=boundary_ts, min_samples_per_split=10
+    )
+
+    X1_tr, X1_te = train_df[REGRESSOR_FEATURES], test_df[REGRESSOR_FEATURES]
+    y1_tr = train_df["Target_Return"]
+    c_tr, c_te = train_df["close"], test_df["close"]
+    tc_tr, tc_te = train_df["Target_Close"], test_df["Target_Close"]
 
     study_reg = optuna.create_study(direction="minimize", sampler=optuna.samplers.TPESampler(seed=42))
-    study_reg.optimize(lambda t: objective_regressor(t, X1_tr, y1_tr, c_tr, tc_tr), n_trials=n_trials)
+    study_reg.optimize(lambda t: objective_regressor(t, X1_tr, y1_tr, c_tr, tc_tr, timestamps=train_df["timestamp"]), n_trials=n_trials)
     best_reg_params = {**study_reg.best_params, "tree_method": "hist", "device": "cpu", "random_state": 42}
     best_xgbr = XGBRegressor(**best_reg_params).fit(X1_tr, y1_tr)
     test_rmse = float(np.sqrt(mean_squared_error(tc_te, c_te * (1.0 + best_xgbr.predict(X1_te)))))
 
-    X2_tr, X2_te = df[CLASSIFIER_FEATURES].iloc[:split], df[CLASSIFIER_FEATURES].iloc[split:]
-    y2_tr, y2_te = df["Target_Movement"].iloc[:split], df["Target_Movement"].iloc[split:]
+    X2_tr, X2_te = train_df[CLASSIFIER_FEATURES], test_df[CLASSIFIER_FEATURES]
+    y2_tr, y2_te = train_df["Target_Movement"], test_df["Target_Movement"]
     study_clf = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=42))
-    study_clf.optimize(lambda t: objective_classifier(t, X2_tr, y2_tr), n_trials=n_trials)
+    study_clf.optimize(lambda t: objective_classifier(t, X2_tr, y2_tr, timestamps=train_df["timestamp"]), n_trials=n_trials)
     best_clf_params = {**study_clf.best_params, "tree_method": "hist", "device": "cpu", "random_state": 42}
     best_xgbc = XGBClassifier(**best_clf_params).fit(X2_tr, y2_tr)
     test_acc = float(accuracy_score(y2_te, best_xgbc.predict(X2_te)))
 
     save_production_models(
         best_xgbc, best_xgbr, CLASSIFIER_FEATURES, ACTIVE_MODEL_VERSION,
-        holdout_df=df.iloc[split:],
+        holdout_df=test_df,
         metrics={"tuned_test_accuracy": round(test_acc, 4), "tuned_test_rmse": round(test_rmse, 2)},
         regressor_features=REGRESSOR_FEATURES,
     )
