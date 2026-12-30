@@ -18,8 +18,21 @@ def test_trading_graph_compilation():
     assert hasattr(app, "invoke")
 
 
-def test_technical_tools_execution():
+def test_technical_tools_execution(monkeypatch):
     import pandas as pd
+    synthetic_binance = pd.DataFrame({
+        "timestamp": pd.date_range("2026-07-01", periods=45, freq="1h", tz="UTC"),
+        "open": [64900.0] * 45, "high": [65200.0] * 45, "low": [64700.0] * 45,
+        "close": [65000.0] * 45, "volume": [2500.0] * 45,
+        "taker_buy_base_volume": [1250.0] * 45,
+        "taker_buy_ratio": [0.50] * 45,
+        "number_of_trades": [15000] * 45,
+        "fng_value": [50.0] * 45,
+        "onchain_num_tx": [300000.0] * 45,
+        "onchain_hash_rate": [600.0] * 45,
+        "onchain_miners_revenue_usd": [30000000.0] * 45,
+    })
+    monkeypatch.setattr("src.ai.workflow.fetch_historical_candles", lambda symbol="BTCUSDT", limit=100: synthetic_binance.copy())
     res = calculate_technical_signals(
         close=65000.0, high=65800.0, low=64700.0, volume=2500.0, taker_buy_ratio=0.62,
     )
@@ -44,12 +57,16 @@ def test_technical_tools_execution():
     assert res_cb["close_price"] == 65000.0
 
 
-def test_trading_graph_bullish_approval():
+def test_trading_graph_bullish_approval(monkeypatch):
+    monkeypatch.setattr("src.ai.workflow.query_macro_sentiment_rag", lambda query="", allow_gemini=None: "offline bullish context")
+    monkeypatch.setattr("src.ai.workflow.fetch_mcp_context", lambda limit=3: {"derivatives_regime": "Neutral Funding"})
+    monkeypatch.setattr("src.ai.workflow.get_multi_model_consensus", lambda f: {"summary": "N/A"})
     state = run_trading_graph(
         symbol="BTCUSDT", current_price=65000.0,
         market_data={"close": 65000.0, "high": 65500.0, "low": 64800.0, "volume": 2000.0, "taker_buy_ratio": 0.65, "number_of_trades": 25000},
         engineered_features={"volatility_range_pct": 1.08, "taker_buy_ratio": 0.65, "rsi_estimate": 62.0},
         ml_forecast={"expected_return_pct": 0.25, "predicted_dollar_move": 162.5, "clears_hurdle": True},
+        use_llm=False,
     )
     assert state["trade_action"] == "BUY"
     assert state["risk_approved"] is True
@@ -82,12 +99,16 @@ def test_risk_critic_sub_hurdle_veto():
     assert "VETOED" in state["risk_critic_critique"]
 
 
-def test_trading_graph_volatility_spike_veto():
+def test_trading_graph_volatility_spike_veto(monkeypatch):
+    monkeypatch.setattr("src.ai.workflow.query_macro_sentiment_rag", lambda query="", allow_gemini=None: "offline volatile context")
+    monkeypatch.setattr("src.ai.workflow.fetch_mcp_context", lambda limit=3: {"derivatives_regime": "Neutral Funding"})
+    monkeypatch.setattr("src.ai.workflow.get_multi_model_consensus", lambda f: {"summary": "N/A"})
     state = run_trading_graph(
         symbol="BTCUSDT", current_price=65000.0,
         market_data={"close": 65000.0, "high": 68000.0, "low": 63500.0, "volume": 8000.0, "taker_buy_ratio": 0.60},
         engineered_features={"volatility_range_pct": 6.92, "taker_buy_ratio": 0.60},
         ml_forecast={"expected_return_pct": 0.15, "predicted_dollar_move": 97.5, "clears_hurdle": True},
+        use_llm=False,
     )
     assert state["risk_approved"] is False
     assert state["recommended_position_pct"] == 0.0
@@ -95,12 +116,16 @@ def test_trading_graph_volatility_spike_veto():
     assert "VETOED" in state["risk_critic_critique"]
 
 
-def test_trading_graph_hold_preservation():
+def test_trading_graph_hold_preservation(monkeypatch):
+    monkeypatch.setattr("src.ai.workflow.query_macro_sentiment_rag", lambda query="", allow_gemini=None: "offline sideways context")
+    monkeypatch.setattr("src.ai.workflow.fetch_mcp_context", lambda limit=3: {"derivatives_regime": "Neutral Funding"})
+    monkeypatch.setattr("src.ai.workflow.get_multi_model_consensus", lambda f: {"summary": "N/A"})
     state = run_trading_graph(
         symbol="BTCUSDT", current_price=65000.0,
         market_data={"close": 65000.0, "high": 65100.0, "low": 64950.0, "volume": 800.0, "taker_buy_ratio": 0.50},
         engineered_features={"volatility_range_pct": 0.23, "taker_buy_ratio": 0.50},
         ml_forecast={"expected_return_pct": 0.005, "predicted_dollar_move": 3.25, "clears_hurdle": False},
+        use_llm=False,
     )
     assert state["trade_action"] == "HOLD"
     assert state["risk_approved"] is True
@@ -108,34 +133,75 @@ def test_trading_graph_hold_preservation():
     assert "Capital preservation" in state["risk_critic_critique"]
 
 
-def test_mcp_server_tools_and_context_fetcher():
-    # verifies mcp server tool functions and agent context fetcher work cleanly
+def test_mcp_server_tools_and_context_fetcher(monkeypatch):
+    # Verifies MCP server parsing and context fetcher using deterministic offline mocks
+    import time
+    from types import SimpleNamespace
+    import pandas as pd
     import src.mcp_server as mcp_srv
 
     assert hasattr(mcp_srv, "get_live_btc_derivatives_pulse")
     assert hasattr(mcp_srv, "get_recent_prediction_error_memories")
     assert hasattr(mcp_srv, "get_recent_btc_news_headlines")
 
+    def _fake_get(url, **kwargs):
+        if "deribit.com" in url:
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"result": {"mark_price": 65100.0, "index_price": 65000.0, "funding_8h": 0.0001}},
+            )
+        if "cryptocompare.com" in url:
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {"Data": [{"title": "BTC holds key range", "published_on": time.time(), "source": "CryptoCompare"}]},
+            )
+        return SimpleNamespace(status_code=404, content=b"", json=lambda: {})
+
+    fake_rec = pd.DataFrame([{
+        "timestamp": "2026-12-30T00:00:00+00:00",
+        "direction_predicted": "UP", "direction_realized": "UP", "direction_correct": True,
+        "predicted_price": 65100.0, "actual_price_at_t_plus_1": 65150.0,
+        "absolute_error_usd": 50.0, "error_attribution_tag": "ACCURATE",
+    }])
+    monkeypatch.setattr(mcp_srv.requests, "get", _fake_get)
+    monkeypatch.setattr("src.database.get_reconciliation_history", lambda limit=5: fake_rec)
+
     pulse = mcp_srv.get_live_btc_derivatives_pulse()
-    assert "funding_rate_8h_pct" in pulse
-    assert "derivatives_regime" in pulse
+    assert pulse["status"] == "LIVE"
+    assert pulse["source"] == "deribit"
+    assert pulse["funding_rate_8h_pct"] == pytest.approx(0.01)
+    assert pulse["futures_basis_usd"] == pytest.approx(100.0)
 
     ctx = fetch_mcp_context(limit=2)
     assert isinstance(ctx, dict)
-    assert "funding_rate_8h_pct" in ctx
-    assert "derivatives_regime" in ctx
-    assert isinstance(ctx["recent_error_memories"], list)
-    assert "news_headlines" in ctx
+    assert ctx["status"] == "LIVE"
+    assert ctx["funding_rate_8h_pct"] == pytest.approx(0.01)
+    assert isinstance(ctx["recent_error_memories"], list) and len(ctx["recent_error_memories"]) == 1
+    assert ctx["news_headlines"] == ["BTC holds key range"]
 
 
-def test_mcp_news_headlines_and_agent_integration():
-    # verifies news headlines tool executes cleanly and returns honest telemetry
-    from src.mcp_server import get_recent_btc_news_headlines
-    res = get_recent_btc_news_headlines(hours_back=2, max_items=3)
-    assert isinstance(res, dict)
-    assert "status" in res
-    assert "headlines" in res
-    assert isinstance(res["headlines"], list)
+def test_mcp_news_headlines_and_agent_integration(monkeypatch):
+    # Verifies CryptoCompare parsing and RSS fallback offline with deterministic responses
+    from datetime import datetime, timezone
+    from email.utils import format_datetime
+    from types import SimpleNamespace
+    import src.mcp_server as mcp_srv
+
+    pub_rfc = format_datetime(datetime.now(timezone.utc))
+    rss_xml = f"<rss><channel><item><title>BTC RSS update</title><pubDate>{pub_rfc}</pubDate></item></channel></rss>".encode("utf-8")
+
+    def _rss_fallback_get(url, **kwargs):
+        if "cryptocompare.com" in url:
+            return SimpleNamespace(status_code=503, json=lambda: {})
+        if "coindesk.com" in url:
+            return SimpleNamespace(status_code=200, content=rss_xml)
+        return SimpleNamespace(status_code=503, content=b"")
+
+    monkeypatch.setattr(mcp_srv.requests, "get", _rss_fallback_get)
+    res = mcp_srv.get_recent_btc_news_headlines(hours_back=2, max_items=3)
+    assert res["status"] == "LIVE"
+    assert res["headlines"] == ["BTC RSS update"]
+    assert res["articles"][0]["source"] == "CoinDesk"
 
 
 def test_gemini_postmortem_offline_handling():
