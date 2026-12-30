@@ -73,7 +73,10 @@ def test_analyze_endpoint(client, sample_features_payload):
     assert "prediction" in data and "explanation" in data and "analyst_commentary" in data
 
 
-def test_agent_trade_endpoint(client):
+def test_agent_trade_endpoint(client, monkeypatch):
+    monkeypatch.setattr("src.ai.workflow.query_macro_sentiment_rag", lambda query="", allow_gemini=None: "offline context")
+    monkeypatch.setattr("src.ai.workflow.fetch_mcp_context", lambda limit=3: {"derivatives_regime": "Unavailable"})
+    monkeypatch.setattr("src.ai.workflow.get_multi_model_consensus", lambda f: {"summary": "N/A"})
     res = client.post("/agents/trade", json={"symbol": "BTCUSDT", "current_price": 65000.0, "market_data": {"close": 65000.0}})
     assert res.status_code == 200 and "trade_action" in res.json() and "conviction_score" in res.json()
 
