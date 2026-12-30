@@ -24,17 +24,39 @@ from config import (
     THRESHOLD_SWEEP,
 )
 from src.data_preprocessing import load_and_clean_data, merge_fear_greed, merge_onchain
-from src.feature_engineering import create_features
+from src.feature_engineering import (
+    chronological_split_with_purge,
+    create_features,
+    filter_valid_precomputed_targets,
+    resolve_eval_start_ts,
+)
 from src.model_loader import load_production_models
 
 
-def load_backtest_data(data_path: Union[str, Path] = FEATURED_BTC_DATA_PATH, split_ratio: float = 0.8) -> pd.DataFrame:
+def load_backtest_data(
+    data_path: Union[str, Path] = FEATURED_BTC_DATA_PATH,
+    split_ratio: float = 0.8,
+    eval_start_ts: Optional[Union[str, pd.Timestamp]] = None,
+    purge_hours: int = 1,
+    raw_data_path: Optional[Union[str, Path]] = None,
+) -> pd.DataFrame:
+    """Loads the post-purge evaluation slice matching the canonical 1-hour boundary policy."""
     if not os.path.exists(data_path):
         raise FileNotFoundError(f"Dataset not found at: {data_path}")
-    df = pd.read_csv(data_path, parse_dates=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+    df = pd.read_csv(data_path, parse_dates=["timestamp"])
     if df.empty:
         raise ValueError(f"Loaded dataset from '{data_path}' is empty.")
-    return df.iloc[int(len(df) * split_ratio):].reset_index(drop=True)
+    if {"Target_Close", "Target_Return", "Target_Movement"}.issubset(df.columns):
+        # Validate precomputed targets in memory against original raw candle timestamps
+        ref_raw = raw_data_path
+        if ref_raw is None and Path(data_path).resolve() == Path(FEATURED_BTC_DATA_PATH).resolve():
+            ref_raw = BTCUSDT_1H_CSV
+        df, _ = filter_valid_precomputed_targets(df, raw_data_path=ref_raw, horizon_hours=1)
+    boundary_ts = resolve_eval_start_ts(data_path, eval_start_ts)
+    _, _, test_df, _ = chronological_split_with_purge(
+        df, split_ratio=split_ratio, purge_hours=purge_hours, horizon_hours=1, eval_start_ts=boundary_ts
+    )
+    return test_df
 
 
 def _simulate_from_signals(
@@ -44,7 +66,8 @@ def _simulate_from_signals(
     taker_fee_rate: float = TAKER_FEE_RATE,
     slippage_rate: float = SLIPPAGE_RATE,
 ) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    # Simulates sequential spot entry/exit with per-side taker fee + slippage
+    # Simulates sequential spot entry/exit with per-side taker fee + slippage.
+    # Limitation: signals computed on bar i execute optimistically at bar i's exact close.
     equity, position = initial_capital, 0
     entry_equity, entry_price, entry_time = 0.0, 0.0, None
     equity_curve, trade_log = [], []
@@ -145,9 +168,11 @@ def calculate_quant_metrics(equity_curve_df: pd.DataFrame, trade_log_df: pd.Data
     }
 
 
-def train_classifier(df: pd.DataFrame, split_idx: int) -> Tuple[LogisticRegression, StandardScaler]:
-    X_train = df[CLASSIFIER_FEATURES].iloc[:split_idx]
-    y_train = df["Target_Movement"].iloc[:split_idx]
+def train_classifier(df: pd.DataFrame, split_idx: Optional[int] = None) -> Tuple[LogisticRegression, StandardScaler]:
+    # Fits scaler and classifier strictly on the training partition (never on purge/test rows)
+    train_part = df if split_idx is None else df.iloc[:split_idx]
+    X_train = train_part[CLASSIFIER_FEATURES]
+    y_train = train_part["Target_Movement"]
     scaler = StandardScaler()
     model = LogisticRegression(max_iter=1000, random_state=42)
     model.fit(scaler.fit_transform(X_train), y_train)
@@ -164,12 +189,19 @@ def run_threshold_sweep(
     data_path: Path = Path(BTCUSDT_1H_CSV),
     output_path: Path = Path(THRESHOLD_SWEEP),
     thresholds: Optional[List[float]] = None,
+    eval_start_ts: Optional[Union[str, pd.Timestamp]] = None,
 ) -> pd.DataFrame:
+    """Runs LogReg probability sweep on the purged evaluation partition.
+
+    WARNING: Writes results to output_path (defaults to data/results/threshold_sweep.csv).
+    """
     sweep_vals = [0.50, 0.55, 0.60, 0.65, 0.70] if thresholds is None else thresholds
-    df = create_features(merge_onchain(merge_fear_greed(load_and_clean_data(data_path), "timestamp"), "timestamp"), drop_na=True)
-    split_idx = int(len(df) * 0.8)
-    test_df = df.iloc[split_idx:].reset_index(drop=True)
-    model, scaler = train_classifier(df, split_idx)
+    df = create_features(merge_onchain(merge_fear_greed(load_and_clean_data(data_path), "timestamp"), "timestamp"), drop_na=True, is_training=True)
+    boundary_ts = resolve_eval_start_ts(data_path, eval_start_ts)
+    train_df, _, test_df, _ = chronological_split_with_purge(
+        df, split_ratio=0.8, purge_hours=1, horizon_hours=1, eval_start_ts=boundary_ts
+    )
+    model, scaler = train_classifier(train_df)
 
     results = []
     for t in sweep_vals:
