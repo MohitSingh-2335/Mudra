@@ -228,6 +228,9 @@ def test_ui_generate_live_forecast_hurdle(monkeypatch):
 
 def test_council_scenarios_and_monkeypatch(monkeypatch):
     monkeypatch.setattr("src.ai.workflow._get_gemini_api_key", lambda: None)
+    monkeypatch.setattr("src.ai.workflow.query_macro_sentiment_rag", lambda query="", allow_gemini=None: "offline context")
+    monkeypatch.setattr("src.ai.workflow.fetch_mcp_context", lambda limit=3: {"derivatives_regime": "Unavailable"})
+    monkeypatch.setattr("src.ai.workflow.get_multi_model_consensus", lambda f: {"summary": "N/A"})
     scenarios = [
         ("HOLD", 0.004, 400.0, 0.49, 0.02, False, "SIDEWAYS"),
         ("BUY", 0.015, 5000.0, 0.65, 0.42, True, "UP"),
@@ -367,6 +370,12 @@ def test_both_providers_exhausted_raises_runtime_error(monkeypatch):
 def test_quant_cycle_feed_exhaustion_returns_failure_without_opening_db_session(monkeypatch):
     monkeypatch.setattr("src.engine.fetch_latest_confirmed_candle", MagicMock(side_effect=MarketFeedExhaustedError("All market feeds exhausted.")))
     monkeypatch.setattr("src.engine.test_connection", lambda: (True, "PostgreSQL", 1.0))
+    from contextlib import contextmanager
+    @contextmanager
+    def _mock_err_db():
+        yield MagicMock()
+    monkeypatch.setattr("src.engine.get_db", _mock_err_db)
+    monkeypatch.setattr("src.engine.log_telemetry", lambda *a, **k: None)
     synced, message, summary = sync_hourly_quant_cycle(force=False)
     assert synced is False and "exhausted" in message.lower() and summary == {}
 
