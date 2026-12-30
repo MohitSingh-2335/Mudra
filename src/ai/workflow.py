@@ -22,18 +22,23 @@ from langsmith import traceable
 from config import (
     ACTIVE_MODEL_VERSION,
     BTCUSDT_1H_CSV,
+    CLASSIFIER_FEATURES,
     CLASSIFIER_MODEL_PATH,
     CLASSIFIER_MODEL_SHA256,
     FEATURED_BTC_DATA_PATH,
     LIVE_FETCH_LIMIT,
     MIN_HURDLE_PCT,
+    REGRESSOR_FEATURES,
     REGRESSOR_MODEL_PATH,
     REGRESSOR_MODEL_SHA256,
     ROUND_TRIP_FRICTION_PCT,
     TOTAL_FRICTION_PER_SIDE_PCT,
 )
 from src.feature_engineering import (
+    OrderFlowDataUnavailableError,
     extract_features_for_inference,
+    is_valid_order_flow_ratio,
+    missing_required_features,
     predict_proba_with_validation,
     predict_with_validation,
     validate_inference_features,
@@ -57,16 +62,23 @@ def fetch_historical_candles(symbol: str = "BTCUSDT", limit: int = LIVE_FETCH_LI
             now_ms = datetime.now(timezone.utc).timestamp() * 1000.0
             closed = [c for c in resp.json() if float(c[6]) <= now_ms]
             if len(closed) >= 35:
-                df_b = pd.DataFrame([
-                    {
+                records_b: List[Dict[str, Any]] = []
+                for c in closed[-limit:]:
+                    vol = float(c[5])
+                    tbv_raw = float(c[9])
+                    valid_tbv = math.isfinite(tbv_raw) and tbv_raw >= 0.0 and (not math.isfinite(vol) or vol < 0.0 or tbv_raw <= vol + 1e-6)
+                    tbv = tbv_raw if valid_tbv else None
+                    tbr = round(tbv / vol, 4) if (tbv is not None and math.isfinite(vol) and vol > 0.0) else None
+                    raw_trades = c[8]
+                    trades_val = int(raw_trades) if (not isinstance(raw_trades, bool) and math.isfinite(float(raw_trades)) and float(raw_trades) >= 0 and float(raw_trades).is_integer()) else None
+                    records_b.append({
                         "timestamp": pd.to_datetime(c[0], unit="ms", utc=True),
                         "open": float(c[1]), "high": float(c[2]), "low": float(c[3]), "close": float(c[4]),
-                        "volume": float(c[5]), "number_of_trades": int(c[8]),
-                        "taker_buy_base_volume": float(c[9]),
-                        "taker_buy_ratio": round(float(c[9]) / float(c[5]), 4) if float(c[5]) > 0 else 0.50,
-                    }
-                    for c in closed[-limit:]
-                ])
+                        "volume": vol, "number_of_trades": trades_val,
+                        "taker_buy_base_volume": tbv,
+                        "taker_buy_ratio": tbr,
+                    })
+                df_b = pd.DataFrame(records_b)
                 try:
                     return enrich_candles_with_macro(df_b)
                 except Exception:
@@ -85,7 +97,10 @@ def fetch_historical_candles(symbol: str = "BTCUSDT", limit: int = LIVE_FETCH_LI
                     {
                         "timestamp": pd.to_datetime(c[0], unit="s", utc=True),
                         "low": float(c[1]), "high": float(c[2]), "open": float(c[3]), "close": float(c[4]),
-                        "volume": float(c[5]), "number_of_trades": None,
+                        "volume": float(c[5]),
+                        "taker_buy_base_volume": None,
+                        "taker_buy_ratio": None,
+                        "number_of_trades": None,
                     }
                     for c in reversed(closed[:limit])
                 ])
@@ -114,7 +129,11 @@ def get_live_market_data(symbol: str = "BTCUSDT") -> Dict[str, Any]:
     df_candles = fetch_historical_candles(symbol=symbol, limit=LIVE_FETCH_LIMIT)
     latest = df_candles.iloc[-1]
     raw_trades = latest.get("number_of_trades")
+    trades_ok = raw_trades is not None and not isinstance(raw_trades, bool) and pd.notna(raw_trades) and math.isfinite(float(raw_trades)) and float(raw_trades) >= 0 and float(raw_trades).is_integer()
     ratio_val = latest.get("taker_buy_ratio")
+    clean_ratio = float(ratio_val) if is_valid_order_flow_ratio(ratio_val) else None
+    tbv_val = latest.get("taker_buy_base_volume")
+    clean_tbv = float(tbv_val) if (tbv_val is not None and not isinstance(tbv_val, bool) and pd.notna(tbv_val) and math.isfinite(float(tbv_val)) and float(tbv_val) >= 0.0) else None
     return {
         "symbol": symbol,
         "close": float(latest["close"]),
@@ -122,8 +141,10 @@ def get_live_market_data(symbol: str = "BTCUSDT") -> Dict[str, Any]:
         "high": float(latest["high"]),
         "low": float(latest["low"]),
         "volume": float(latest["volume"]),
-        "taker_buy_ratio": float(ratio_val) if pd.notna(ratio_val) and ratio_val is not None else 0.50,
-        "number_of_trades": int(raw_trades) if pd.notna(raw_trades) and raw_trades is not None else None,
+        "taker_buy_base_volume": clean_tbv,
+        "taker_buy_ratio": clean_ratio,
+        "number_of_trades": int(float(raw_trades)) if trades_ok else None,
+        "order_flow_available": clean_ratio is not None and clean_tbv is not None and trades_ok,
         "timestamp": latest.get("timestamp"),
         "source": "Market Data Feed",
         "status": "online",
@@ -135,9 +156,9 @@ def calculate_technical_signals(
     close: Optional[float] = None, high: Optional[float] = None, low: Optional[float] = None,
     volume: Optional[float] = None, taker_buy_ratio: Optional[float] = None, open_price: Optional[float] = None,
     timestamp: Optional[Union[str, datetime]] = None, candles: Optional[Union[pd.DataFrame, List[Dict[str, Any]]]] = None,
-    symbol: str = "BTCUSDT",
+    symbol: str = "BTCUSDT", allow_missing_order_flow: bool = False,
 ) -> Dict[str, Any]:
-    """Computes technical indicators with strict training parity."""
+    """Computes technical indicators with strict training parity and zero fabricated order-flow inputs."""
     candles_df = pd.DataFrame(candles) if isinstance(candles, list) else (candles.copy() if candles is not None else fetch_historical_candles(symbol=symbol, limit=LIVE_FETCH_LIMIT))
     if not candles_df.empty:
         idx = candles_df.index[-1]
@@ -152,21 +173,7 @@ def calculate_technical_signals(
         if open_price and open_price > 0:
             candles_df.at[idx, "open"] = float(open_price)
         if taker_buy_ratio is not None:
-            candles_df.at[idx, "taker_buy_ratio"] = float(taker_buy_ratio)
-
-        # Fill taker_buy_ratio and base volume only where missing (never overwriting real Binance c[9])
-        if "taker_buy_ratio" not in candles_df.columns:
-            candles_df["taker_buy_ratio"] = 0.50
-        else:
-            candles_df["taker_buy_ratio"] = pd.to_numeric(candles_df["taker_buy_ratio"], errors="coerce").fillna(0.50)
-
-        vol_s = pd.to_numeric(candles_df["volume"], errors="coerce").fillna(0.0)
-        ratio_s = candles_df["taker_buy_ratio"]
-        if "taker_buy_base_volume" not in candles_df.columns:
-            candles_df["taker_buy_base_volume"] = (vol_s * ratio_s).round(4)
-        else:
-            existing_tbv = pd.to_numeric(candles_df["taker_buy_base_volume"], errors="coerce")
-            candles_df["taker_buy_base_volume"] = existing_tbv.fillna((vol_s * ratio_s).round(4))
+            candles_df.at[idx, "taker_buy_ratio"] = float(taker_buy_ratio) if is_valid_order_flow_ratio(taker_buy_ratio) else float("nan")
 
         if timestamp:
             candles_df.at[idx, "timestamp"] = pd.to_datetime(timestamp)
@@ -176,13 +183,32 @@ def calculate_technical_signals(
                 candles_df = enrich_candles_with_macro(candles_df)
             except Exception:
                 pass
-    return extract_features_for_inference(candles_df)
+    return extract_features_for_inference(candles_df, allow_missing_order_flow=allow_missing_order_flow)
 
 
 def get_model_return_forecast(features: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Runs dual inference using SHA-256 verified XGBoost regressor and classifier."""
     if not features or not isinstance(features, dict):
         raise ValueError("Invalid features dictionary passed to get_model_return_forecast.")
+
+    missing_m1 = sorted(set(missing_required_features(features, REGRESSOR_FEATURES) + missing_required_features(features, CLASSIFIER_FEATURES)))
+    if missing_m1:
+        return {
+            "expected_return_pct": None,
+            "predicted_dollar_move": None,
+            "predicted_target_price": None,
+            "clears_hurdle": False,
+            "hurdle_threshold_pct": round(MIN_HURDLE_PCT, 4),
+            "direction": None,
+            "direction_badge": "UNAVAILABLE",
+            "direction_probability_up": None,
+            "direction_probability_down": None,
+            "confidence": None,
+            "model_version": ACTIVE_MODEL_VERSION,
+            "status": "unavailable",
+            "reason": f"Required features unavailable for {ACTIVE_MODEL_VERSION}: {missing_m1}",
+            "missing_features": missing_m1,
+        }
 
     df_reg = validate_inference_features(features, model_type="regressor")
     df_clf = validate_inference_features(features, model_type="classifier")
@@ -253,19 +279,26 @@ def get_multi_model_consensus(features: Optional[Dict[str, Any]] = None) -> Dict
             row_feats = dict(features)
             if ver.startswith("lgbm_v3") and "sma_10_true_dist_pct" in row_feats:
                 row_feats["sma_10_dist_pct"] = row_feats["sma_10_true_dist_pct"]
-            if not all(k in row_feats for k in req_f):
+            # Skip any model with missing, None, NaN, Inf, or boolean required features
+            if missing_required_features(row_feats, req_f):
                 continue
-            inp = pd.DataFrame([{k: row_feats[k] for k in req_f}])
+            inp = pd.DataFrame([{k: float(row_feats[k]) for k in req_f}])
             clf_m, reg_m = info.get("classifier"), info.get("regressor")
             if clf_m is not None:
                 if hasattr(clf_m, "predict_proba"):
-                    votes[ver] = "UP" if float(clf_m.predict_proba(inp)[0][1]) >= 0.50 else "DOWN"
+                    prob_up = float(clf_m.predict_proba(inp)[0][1])
+                    if not math.isfinite(prob_up):
+                        continue
+                    votes[ver] = "UP" if prob_up >= 0.50 else "DOWN"
                 else:
                     votes[ver] = "UP" if int(clf_m.predict(inp)[0]) == 1 else "DOWN"
             elif reg_m is not None:
-                votes[ver] = "UP" if float(reg_m.predict(inp)[0]) >= 0 else "DOWN"
+                reg_val = float(reg_m.predict(inp)[0])
+                if not math.isfinite(reg_val):
+                    continue
+                votes[ver] = "UP" if reg_val >= 0 else "DOWN"
         if not votes:
-            return {"summary": "Model consensus unavailable", "up_count": 0, "down_count": 0, "total": 0}
+            return {"summary": "Model consensus unavailable (missing required features)", "up_count": 0, "down_count": 0, "total": 0}
         up = sum(1 for v in votes.values() if v == "UP")
         detail_str = ", ".join(f"{v}: {d}" for v, d in sorted(votes.items()))
         return {"summary": f"{up}/{len(votes)} Models Bullish ({detail_str})", "up_count": up, "down_count": len(votes) - up, "total": len(votes), "votes": votes}
@@ -344,6 +377,24 @@ def _resolve_valid_price(market_res: Any, current_price: float) -> float:
     return float(close_raw)
 
 
+def _extract_order_flow_state(state: AgentState) -> Tuple[bool, Optional[float], bool, bool]:
+    """Resolves genuine taker ratio validity and explicit unavailable flags without fabricating neutrals."""
+    md = state.get("market_data") if isinstance(state.get("market_data"), dict) else {}
+    ef = state.get("engineered_features") if isinstance(state.get("engineered_features"), dict) else {}
+    ml = state.get("ml_forecast") if isinstance(state.get("ml_forecast"), dict) else {}
+
+    raw_taker = md.get("taker_buy_ratio") if "taker_buy_ratio" in md else ef.get("taker_buy_ratio")
+    taker_valid = is_valid_order_flow_ratio(raw_taker)
+    taker_ratio = float(raw_taker) if taker_valid else None
+    of_unavailable = (
+        md.get("order_flow_available") is False
+        or ef.get("order_flow_available") is False
+        or ef.get("order_flow_status") == "UNAVAILABLE"
+    )
+    forecast_unavailable = ml.get("status") == "unavailable"
+    return taker_valid, taker_ratio, of_unavailable, forecast_unavailable
+
+
 def strategist_node(state: AgentState) -> AgentState:
     state["tools_called"] = state.get("tools_called", [])
     symbol = state.get("symbol", "BTCUSDT")
@@ -363,25 +414,30 @@ def strategist_node(state: AgentState) -> AgentState:
             "volume": float(market_res.get("volume", 1500.0)),
         }
         if isinstance(market_res, dict) and market_res.get("taker_buy_ratio") is not None:
-            tech_kwargs["taker_buy_ratio"] = float(market_res["taker_buy_ratio"])
+            raw_md_taker = market_res["taker_buy_ratio"]
+            tech_kwargs["taker_buy_ratio"] = float(raw_md_taker) if is_valid_order_flow_ratio(raw_md_taker) else raw_md_taker
         if isinstance(market_res, dict) and market_res.get("candles") is not None:
             tech_kwargs["candles"] = market_res["candles"]
-        state["engineered_features"] = calculate_technical_signals(**tech_kwargs)
+        try:
+            state["engineered_features"] = calculate_technical_signals(**tech_kwargs)
+        except OrderFlowDataUnavailableError:
+            state["engineered_features"] = calculate_technical_signals(**tech_kwargs, allow_missing_order_flow=True)
         state["tools_called"].append("calculate_technical_signals")
 
     if not state.get("ml_forecast"):
         state["ml_forecast"] = get_model_return_forecast(features={**state.get("engineered_features", {}), "close": state["current_price"]})
         state["tools_called"].append("get_model_return_forecast")
 
+    taker_valid, taker_ratio, of_unavailable, forecast_unavailable = _extract_order_flow_state(state)
+
     if not state.get("rag_context"):
         vol_spread = state.get("engineered_features", {}).get("volatility_range_pct", 1.0)
-        taker_ratio_feat = state.get("engineered_features", {}).get("taker_buy_ratio", 0.50)
         clears_h = state.get("ml_forecast", {}).get("clears_hurdle", False)
         if vol_spread > 3.8:
             query = f"{symbol} extreme volatility liquidation flush cascade risk"
-        elif clears_h and taker_ratio_feat >= 0.52:
+        elif clears_h and taker_ratio is not None and not of_unavailable and taker_ratio >= 0.52:
             query = f"{symbol} bullish momentum spot ETF inflows liquidity expansion"
-        elif taker_ratio_feat < 0.48:
+        elif taker_ratio is not None and not of_unavailable and taker_ratio < 0.48:
             query = f"{symbol} distribution selling pressure retail fear capitulation"
         else:
             query = f"{symbol} sideways chop mean reversion range regime"
@@ -399,14 +455,21 @@ def strategist_node(state: AgentState) -> AgentState:
     if not state.get("timestamp"):
         state["timestamp"] = datetime.now(timezone.utc).isoformat()
 
-    pred_return = state["ml_forecast"].get("expected_return_pct", 0.0)
-    pred_move = state["ml_forecast"].get("predicted_dollar_move", 0.0)
-    clears_hurdle = state["ml_forecast"].get("clears_hurdle", False)
-    raw_taker = state["market_data"].get("taker_buy_ratio")
-    taker_ratio = float(raw_taker) if raw_taker is not None else 0.50
-    direction = state["ml_forecast"].get("direction", "SIDEWAYS")
-    direction_badge = state["ml_forecast"].get("direction_badge", "NEUTRAL")
-    prob_up = state["ml_forecast"].get("direction_probability_up", 50.0)
+    pred_return_raw = state["ml_forecast"].get("expected_return_pct")
+    pred_move_raw = state["ml_forecast"].get("predicted_dollar_move")
+    has_pred_ret, pred_return = _parse_float(pred_return_raw)
+    has_pred_move, pred_move = _parse_float(pred_move_raw)
+    clears_hurdle = bool(state["ml_forecast"].get("clears_hurdle", False)) and not forecast_unavailable and has_pred_ret
+    direction = state["ml_forecast"].get("direction") or "UNAVAILABLE"
+    direction_badge = state["ml_forecast"].get("direction_badge") or "UNAVAILABLE"
+    prob_up_raw = state["ml_forecast"].get("direction_probability_up")
+    has_prob_up, prob_up = _parse_float(prob_up_raw)
+    taker_str = f"{taker_ratio:.4f}" if (taker_valid and not of_unavailable) else "UNAVAILABLE (Missing order-flow data)"
+    forecast_str = (
+        f"{pred_return:+.4f}% (${pred_move:+,.2f}) | Direction: {direction} ({direction_badge}) | Up Prob: {prob_up:.1f}%"
+        if (not forecast_unavailable and has_pred_ret and has_pred_move and has_prob_up)
+        else "UNAVAILABLE (Required model features missing)"
+    )
 
     api_key = _get_gemini_api_key() if state.get("use_llm", True) else None
     if api_key:
@@ -419,10 +482,10 @@ def strategist_node(state: AgentState) -> AgentState:
             prompt = (
                 f"You are the Lead Quantitative Strategist at Mudra. Return strict JSON:\n"
                 f"- Symbol: {symbol} | Price: ${state['current_price']:,.2f}\n"
-                f"- XGBoost Return: {pred_return:+.4f}% (${pred_move:+,.2f}) | Direction: {direction} ({direction_badge}) | Up Prob: {prob_up:.1f}%\n"
+                f"- XGBoost Return: {forecast_str}\n"
                 f"- Multi-Model Consensus: {consensus}\n"
                 f"- Derivatives Pulse: Funding {fund_str} ({deriv_regime})\n"
-                f"- Fee Hurdle: {'CLEARED' if clears_hurdle else 'SUB-HURDLE'} | Taker Ratio: {taker_ratio:.4f}\n"
+                f"- Fee Hurdle: {'CLEARED' if clears_hurdle else 'SUB-HURDLE'} | Taker Ratio: {taker_str}\n"
                 f"- Context: {state['rag_context'][:450]}\n"
                 f"JSON Keys: trade_action (BUY/SELL/HOLD), conviction_score (1-10), executive_summary, strategist_thesis"
             )
@@ -442,7 +505,14 @@ def strategist_node(state: AgentState) -> AgentState:
 
     # Deterministic rule fallback (reserves LLM quota in hourly cron when use_llm=False)
     state["circuit_breaker_active"] = True
-    if clears_hurdle and (pred_return > 0 or direction == "UP") and taker_ratio >= 0.50:
+    if forecast_unavailable or not has_pred_ret:
+        action, conviction = "HOLD", 4
+        reason = state["ml_forecast"].get("reason") or "Required model features unavailable."
+        summary = f"Order-flow / forecast unavailable: {reason} Holding cash."
+    elif of_unavailable or not taker_valid or taker_ratio is None:
+        action, conviction = "HOLD", 4
+        summary = "Missing or invalid order-flow taker_buy_ratio; refusing to fabricate neutral evidence or open new directional trades. Cash preserved."
+    elif clears_hurdle and (pred_return > 0 or direction == "UP") and taker_ratio >= 0.50:
         action, conviction = "BUY", min(9, int(5 + (pred_return * 20) + (taker_ratio - 0.5) * 10))
         summary = f"Bullish setup: Return {pred_return:+.4f}% clears {MIN_HURDLE_PCT:.2f}% estimated round-trip hurdle ({direction_badge}, Up: {prob_up:.1f}%) with taker buying {taker_ratio:.2%}."
     elif clears_hurdle and (pred_return < 0 or direction == "DOWN") and taker_ratio < 0.50:
@@ -457,7 +527,7 @@ def strategist_node(state: AgentState) -> AgentState:
     state["trade_action"] = action  # type: ignore[assignment]
     state["conviction_score"] = conviction
     state["executive_summary"] = summary
-    state["strategist_thesis"] = f"Strategist Rule Signal: {action} ({conviction}/10). XGBoost: ${pred_move:+,.2f} ({pred_return:+.4f}%). Consensus: {consensus_txt}. Derivatives: {mcp_txt}. Taker: {taker_ratio:.4f}. Hurdle: {clears_hurdle}."
+    state["strategist_thesis"] = f"Strategist Rule Signal: {action} ({conviction}/10). XGBoost: {forecast_str}. Consensus: {consensus_txt}. Derivatives: {mcp_txt}. Taker: {taker_str}. Hurdle: {clears_hurdle}."
     return state
 
 
@@ -509,6 +579,14 @@ def risk_critic_node(state: AgentState) -> AgentState:
         return state
 
     ml_forecast = state.get("ml_forecast") if isinstance(state.get("ml_forecast"), dict) else {}
+    taker_valid, _taker_ratio, of_unavailable, forecast_unavailable = _extract_order_flow_state(state)
+    if forecast_unavailable:
+        return _apply_veto(
+            state,
+            f"Forecast Unavailable: {ml_forecast.get('reason') or 'Required model features missing'}",
+            f"VETOED BY RISK CRITIC: {action} order blocked because model forecast is unavailable.",
+        )
+
     has_valid_return, expected_return = _parse_float(ml_forecast.get("expected_return_pct"))
     raw_clears = ml_forecast.get("clears_hurdle")
     dir_match = has_valid_return and ((action == "BUY" and expected_return > 0.0) or (action == "SELL" and expected_return < 0.0))
@@ -524,6 +602,14 @@ def risk_critic_node(state: AgentState) -> AgentState:
         else:
             reason = "Sub-Hurdle Fee Drag: Upstream clears_hurdle contract did not authorize active trade"
         return _apply_veto(state, reason, f"VETOED BY RISK CRITIC: {action} order fails empirical friction hurdle ({TOTAL_FRICTION_PER_SIDE_PCT:.2f}% per side).")
+
+    # Deterministic gate: neither rules nor LLM proposals may open BUY/SELL without valid order-flow telemetry
+    if of_unavailable or not taker_valid:
+        return _apply_veto(
+            state,
+            "Missing Order-Flow Data: Valid observed taker_buy_ratio is required to authorize directional trades",
+            f"VETOED BY RISK CRITIC: {action} order blocked because order-flow telemetry is unavailable or invalid.",
+        )
 
     features = state.get("engineered_features") if isinstance(state.get("engineered_features"), dict) else {}
     has_valid_vol, vol_spread_pct = _parse_float(features.get("volatility_range_pct"), min_val=0.0)
