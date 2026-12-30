@@ -250,11 +250,18 @@ def get_model_return_forecast(features: Optional[Dict[str, Any]] = None) -> Dict
     }
 
 
-def query_macro_sentiment_rag(query: str = "Bitcoin macroeconomic market sentiment and regime") -> str:
+def query_macro_sentiment_rag(
+    query: str = "Bitcoin macroeconomic market sentiment and regime",
+    allow_gemini: Optional[bool] = None,
+) -> str:
     """Queries ChromaDB vector store for market regime rules and episodic error memory."""
     try:
-        docs = get_rag_agent().retrieve_market_context(query, n_results=2) or []
-        err_memories = [m["document"] for m in query_similar_error_memories(query_text=query, n_results=2) if "document" in m]
+        docs = get_rag_agent(allow_gemini=allow_gemini).retrieve_market_context(query, n_results=2, allow_gemini=allow_gemini) or []
+        err_memories = [
+            m["document"]
+            for m in query_similar_error_memories(query_text=query, n_results=2, allow_gemini=allow_gemini)
+            if "document" in m
+        ]
         parts: List[str] = []
         if docs:
             parts.append(" | ".join(docs))
@@ -441,7 +448,8 @@ def strategist_node(state: AgentState) -> AgentState:
             query = f"{symbol} distribution selling pressure retail fear capitulation"
         else:
             query = f"{symbol} sideways chop mean reversion range regime"
-        state["rag_context"] = query_macro_sentiment_rag(query=query)
+        # Match RAG embedding permissions strictly to whether keyed LLM execution is authorized
+        state["rag_context"] = query_macro_sentiment_rag(query=query, allow_gemini=bool(state.get("use_llm", True)))
         state["tools_called"].append("query_macro_sentiment_rag")
 
     if not state.get("mcp_context"):
