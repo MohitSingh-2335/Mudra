@@ -665,17 +665,17 @@ def generate_registered_model_forecast(
         # Model 3 uses true 10-period SMA distance while keeping the 5-period feature intact for Model 2.
         if str(model_version).startswith("lgbm_v3") and "sma_10_true_dist_pct" in f_dict:
             f_dict["sma_10_dist_pct"] = f_dict["sma_10_true_dist_pct"]
-        if not r_feats or not all(k in f_dict for k in r_feats):
+        if not r_feats or fe.missing_required_features(f_dict, r_feats):
             return None
-        reg_inp = pd.DataFrame([{k: f_dict[k] for k in r_feats}])
+        reg_inp = pd.DataFrame([{k: float(f_dict[k]) for k in r_feats}])
         pred_ret = float(reg_model.predict(reg_inp)[0])
         curr_price = float(live_df["close"].iloc[-1])
         pred_move = curr_price * pred_ret
 
         prob_up, prob_down = 50.0, 50.0
         pred_dir = "UP" if pred_ret >= 0.0 else "DOWN"
-        if clf_model is not None and c_feats and all(k in f_dict for k in c_feats):
-            clf_inp = reg_inp if c_feats == r_feats else pd.DataFrame([{k: f_dict[k] for k in c_feats}])
+        if clf_model is not None and c_feats and not fe.missing_required_features(f_dict, c_feats):
+            clf_inp = reg_inp if c_feats == r_feats else pd.DataFrame([{k: float(f_dict[k]) for k in c_feats}])
             if hasattr(clf_model, "predict_proba"):
                 probs = clf_model.predict_proba(clf_inp)[0]
                 prob_down, prob_up = float(probs[0]) * 100.0, float(probs[1]) * 100.0
