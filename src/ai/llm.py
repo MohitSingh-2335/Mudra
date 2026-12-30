@@ -296,9 +296,11 @@ def _generate_fallback_report(pred_price: float, pred_return: float, pred_move_t
 def generate_market_commentary(
     current_price: float, pred_price: float, pred_return: float, pred_move_text: str,
     top_pos_drivers: List[Dict[str, Any]], top_neg_drivers: List[Dict[str, Any]],
-    rag_docs: Optional[List[str]] = None,
+    rag_docs: Optional[List[str]] = None, use_llm: bool = True,
 ) -> MarketAnalystReport:
-    """Generates structured market commentary via Gemini, falling back honestly if offline."""
+    """Generates structured market commentary via Gemini when enabled, otherwise returns deterministic fallback."""
+    if not use_llm:
+        return _generate_fallback_report(pred_price, pred_return, pred_move_text)
     api_key = _get_gemini_api_key()
     if not api_key:
         return _generate_fallback_report(pred_price, pred_return, pred_move_text)
