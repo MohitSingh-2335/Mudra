@@ -59,7 +59,7 @@ def isolated_sqlite_db(monkeypatch):
     monkeypatch.setattr(engine_mod, "fetch_mcp_context", lambda limit=3: {"derivatives_status": "OFFLINE", "news_status": "UNAVAILABLE", "news_headlines": []})
     monkeypatch.setattr(engine_mod, "generate_hourly_postmortem_with_gemini", lambda *a, **k: {"gemini_status": "UNAVAILABLE", "error_detail": "skipped in test", "per_model": {}})
     monkeypatch.setattr(workflow, "fetch_mcp_context", lambda limit=3: {"derivatives_status": "OFFLINE", "news_status": "UNAVAILABLE", "news_headlines": []})
-    monkeypatch.setattr(workflow, "query_macro_sentiment_rag", lambda query="": "offline test context")
+    monkeypatch.setattr(workflow, "query_macro_sentiment_rag", lambda query="", allow_gemini=None: "offline test context")
     try:
         yield session
     finally:
@@ -316,7 +316,7 @@ def test_risk_decisions_block_missing_order_flow_for_rules_and_mocked_llm(monkey
         "expected_return_pct": -0.35, "predicted_dollar_move": -227.5, "clears_hurdle": True,
         "direction": "DOWN", "direction_badge": "BEARISH", "direction_probability_up": 32.0, "status": "success",
     }
-    monkeypatch.setattr(workflow, "query_macro_sentiment_rag", lambda query="": "test rag")
+    monkeypatch.setattr(workflow, "query_macro_sentiment_rag", lambda query="", allow_gemini=None: "test rag")
     monkeypatch.setattr(workflow, "fetch_mcp_context", lambda limit=3: {"derivatives_regime": "Unavailable"})
     monkeypatch.setattr(workflow, "get_multi_model_consensus", lambda f: {"summary": "N/A"})
 
@@ -504,7 +504,7 @@ def test_null_prediction_lifecycle_reconciliation_and_force_preserves_valid_fore
 def test_api_agent_trade_response_accepts_unavailable_forecast(monkeypatch):
     from src.api import AgentTradeResponse
 
-    monkeypatch.setattr(workflow, "query_macro_sentiment_rag", lambda query="": "offline")
+    monkeypatch.setattr(workflow, "query_macro_sentiment_rag", lambda query="", allow_gemini=None: "offline")
     monkeypatch.setattr(workflow, "fetch_mcp_context", lambda limit=3: {"derivatives_regime": "Unavailable"})
     monkeypatch.setattr(workflow, "get_multi_model_consensus", lambda f: {"summary": "N/A"})
     monkeypatch.setattr(workflow, "_get_gemini_api_key", lambda: "fake-key")
