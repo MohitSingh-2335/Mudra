@@ -53,6 +53,7 @@ from src.ai.workflow import (
     get_model_return_forecast,
     run_trading_graph,
 )
+from src.feature_engineering import OrderFlowDataUnavailableError, missing_required_features
 from src.database import (
     CouncilAudit, HourlyPostmortem, MarketTick, ModelPrediction, ModelRegistry, PaperPortfolio, Reconciliation,
     get_db, log_telemetry, test_connection,
@@ -483,19 +484,21 @@ def _build_ohlcv_records(selected: List[Any], is_binance: bool) -> List[Dict[str
     for k in selected:
         if is_binance:
             vol = float(k[5])
-            taker_vol = float(k[9])
+            taker_vol_raw = float(k[9])
+            valid_tbv = math.isfinite(taker_vol_raw) and taker_vol_raw >= 0.0 and (not math.isfinite(vol) or vol < 0.0 or taker_vol_raw <= vol + 1e-6)
+            taker_vol = taker_vol_raw if valid_tbv else None
             records.append({
                 "timestamp": pd.to_datetime(float(k[0]), unit="ms", utc=True),
                 "open": float(k[1]), "high": float(k[2]), "low": float(k[3]), "close": float(k[4]),
                 "volume": vol, "number_of_trades": _parse_trade_count(k[8]),
                 "taker_buy_base_volume": taker_vol,
-                "taker_buy_ratio": round(taker_vol / vol, 4) if vol > 0 else None,
+                "taker_buy_ratio": round(taker_vol / vol, 4) if (taker_vol is not None and math.isfinite(vol) and vol > 0.0) else None,
             })
         else:
             records.append({
                 "timestamp": pd.to_datetime(float(k[0]), unit="s", utc=True),
                 "low": float(k[1]), "high": float(k[2]), "open": float(k[3]), "close": float(k[4]),
-                "volume": float(k[5]), "number_of_trades": None,
+                "volume": float(k[5]), "taker_buy_base_volume": None, "taker_buy_ratio": None, "number_of_trades": None,
             })
     return records
 
@@ -620,21 +623,37 @@ def _persist_tick_and_predictions(
     signals_output: Dict[str, Any], ml_output: Dict[str, Any],
     is_existing: bool, existing: Optional[MarketTick], force: bool,
 ) -> MarketTick:
-    # Upserts MarketTick and records primary plus shadow model predictions
-    pred_return = float(ml_output.get("expected_return_pct", 0.0))
-    pred_price = float(ml_output.get("predicted_target_price", candle["close"]))
-    confidence = float(ml_output.get("confidence", 0.50))
-    clears_hurdle = bool(ml_output.get("clears_hurdle", False))
-    safe_features = json.loads(json.dumps(signals_output, default=str)) if signals_output else None
+    # Upserts MarketTick and records primary plus shadow predictions only when model inputs are valid
+    m1_available = ml_output.get("status") != "unavailable" and ml_output.get("expected_return_pct") is not None and ml_output.get("predicted_target_price") is not None
+    pred_return = float(ml_output["expected_return_pct"]) if m1_available else None
+    pred_price = float(ml_output["predicted_target_price"]) if m1_available else None
+    confidence = float(ml_output.get("confidence", 0.50)) if (m1_available and ml_output.get("confidence") is not None) else None
+    clears_hurdle = bool(ml_output.get("clears_hurdle", False)) if m1_available else False
+    safe_features = json.loads(json.dumps(signals_output, default=str, allow_nan=False)) if signals_output else None
 
     if is_existing and existing is not None:
         current_tick = existing
         if force:
-            current_tick.predicted_return_1h = pred_return
-            current_tick.predicted_price_1h = pred_price
-            current_tick.model_confidence = confidence
-            current_tick.features = safe_features
-            session.flush()
+            if m1_available:
+                current_tick.predicted_return_1h = pred_return
+                current_tick.predicted_price_1h = pred_price
+                current_tick.model_confidence = confidence
+                current_tick.features = safe_features
+                session.flush()
+            else:
+                # Preserve previously valid forecasts on forced reruns when order-flow is unavailable
+                has_prior_forecast = (
+                    current_tick.predicted_price_1h is not None
+                    or current_tick.predicted_return_1h is not None
+                )
+                if not has_prior_forecast:
+                    current_tick.features = safe_features
+                    session.flush()
+                else:
+                    sync_logger.warning(
+                        "Preserved existing valid forecast for tick #%s on forced rerun with unavailable order-flow.",
+                        current_tick.id,
+                    )
     else:
         current_tick = MarketTick(
             timestamp=latest_ts, open=candle["open"], high=candle["high"], low=candle["low"],
@@ -645,24 +664,27 @@ def _persist_tick_and_predictions(
         session.add(current_tick)
         session.flush()
 
-    try:
-        with session.begin_nested():
-            ensure_model_registered(session, ACTIVE_MODEL_VERSION)
-            m1_pred = session.execute(
-                select(ModelPrediction).where(ModelPrediction.tick_id == current_tick.id, ModelPrediction.model_version == ACTIVE_MODEL_VERSION)
-            ).scalars().first()
-            if not m1_pred:
-                session.add(ModelPrediction(
-                    tick_id=current_tick.id, model_version=ACTIVE_MODEL_VERSION, run_mode="PRIMARY", is_primary=True,
-                    feature_schema_version=FEATURE_SCHEMA_VERSION, predicted_return_pct=pred_return,
-                    predicted_price_1h=pred_price,
-                    direction_predicted=ml_output.get("direction", "UP" if pred_return >= 0 else "DOWN"),
-                    direction_prob_up=float(ml_output.get("direction_probability_up", 50.0)) / 100.0,
-                    clears_hurdle=clears_hurdle,
-                ))
-                session.flush()
-    except Exception as m1_err:
-        sync_logger.warning("Failed primary model prediction write: %s", type(m1_err).__name__)
+    if m1_available:
+        try:
+            with session.begin_nested():
+                ensure_model_registered(session, ACTIVE_MODEL_VERSION)
+                m1_pred = session.execute(
+                    select(ModelPrediction).where(ModelPrediction.tick_id == current_tick.id, ModelPrediction.model_version == ACTIVE_MODEL_VERSION)
+                ).scalars().first()
+                if not m1_pred:
+                    session.add(ModelPrediction(
+                        tick_id=current_tick.id, model_version=ACTIVE_MODEL_VERSION, run_mode="PRIMARY", is_primary=True,
+                        feature_schema_version=FEATURE_SCHEMA_VERSION, predicted_return_pct=pred_return,
+                        predicted_price_1h=pred_price,
+                        direction_predicted=ml_output.get("direction", "UP" if pred_return >= 0 else "DOWN"),
+                        direction_prob_up=float(ml_output.get("direction_probability_up", 50.0)) / 100.0,
+                        clears_hurdle=clears_hurdle,
+                    ))
+                    session.flush()
+        except Exception as m1_err:
+            sync_logger.warning("Failed primary model prediction write: %s", type(m1_err).__name__)
+    else:
+        sync_logger.warning("Skipped primary %s prediction for tick #%s: %s", ACTIVE_MODEL_VERSION, current_tick.id, ml_output.get("reason") or "required features unavailable")
 
     try:
         from src.model_loader import get_registered_models
@@ -676,16 +698,22 @@ def _persist_tick_and_predictions(
                 c_clf, c_reg = cand_spec.get("classifier"), cand_spec.get("regressor")
                 if not (c_feats and r_feats and c_clf is not None and c_reg is not None):
                     continue
-                if not (all(k in signals_output for k in c_feats) and all(k in signals_output for k in r_feats)):
-                    continue
                 f_map = dict(signals_output)
                 # Supply true 10-hour SMA distance for Model 3 without changing Model 2's 5-hour feature
                 if cand_version.startswith("lgbm_v3") and "sma_10_true_dist_pct" in f_map:
                     f_map["sma_10_dist_pct"] = f_map["sma_10_true_dist_pct"]
-                clf_df = pd.DataFrame([{k: f_map[k] for k in c_feats}])
-                reg_df = clf_df if r_feats == c_feats else pd.DataFrame([{k: f_map[k] for k in r_feats}])
+                missing_c = missing_required_features(f_map, c_feats)
+                missing_r = missing_required_features(f_map, r_feats)
+                if missing_c or missing_r:
+                    sync_logger.warning("Skipped shadow %s prediction for tick #%s: missing features %s", cand_version, current_tick.id, sorted(set(missing_c + missing_r)))
+                    continue
+                clf_df = pd.DataFrame([{k: float(f_map[k]) for k in c_feats}])
+                reg_df = clf_df if r_feats == c_feats else pd.DataFrame([{k: float(f_map[k]) for k in r_feats}])
                 c_prob_up = float(c_clf.predict_proba(clf_df)[0][1]) if hasattr(c_clf, "predict_proba") else 0.5
                 c_ret = float(c_reg.predict(reg_df)[0])
+                if not (math.isfinite(c_prob_up) and 0.0 <= c_prob_up <= 1.0 and math.isfinite(c_ret)):
+                    sync_logger.warning("Skipped shadow %s prediction for tick #%s: non-finite output", cand_version, current_tick.id)
+                    continue
                 close_f = float(candle["close"])
                 c_price = float(close_f * (1.0 + c_ret))
                 c_ret_pct = float(((c_price - close_f) / close_f) * 100.0)
@@ -808,10 +836,18 @@ def sync_hourly_quant_cycle(force: bool = False, candle: Optional[Dict[str, Any]
         already_executed = is_paper_trade_executed_for_tick(session, existing.id) if is_existing else False
 
         print("[QUANT STAGE 2/5] Calculating technical features and ML model forecasts...", flush=True)
-        signals_output = calculate_technical_signals(
-            close=candle["close"], open_price=candle["open"], high=candle["high"], low=candle["low"],
-            volume=candle["volume"], taker_buy_ratio=candle.get("taker_buy_ratio"), timestamp=latest_ts, candles=candle.get("candles"),
-        )
+        try:
+            signals_output = calculate_technical_signals(
+                close=candle["close"], open_price=candle["open"], high=candle["high"], low=candle["low"],
+                volume=candle["volume"], taker_buy_ratio=candle.get("taker_buy_ratio"), timestamp=latest_ts, candles=candle.get("candles"),
+            )
+        except OrderFlowDataUnavailableError as of_err:
+            sync_logger.warning("Order-flow data unavailable for %s; persisting candle without fabricated forecasts: %s", latest_ts.isoformat(), of_err)
+            signals_output = calculate_technical_signals(
+                close=candle["close"], open_price=candle["open"], high=candle["high"], low=candle["low"],
+                volume=candle["volume"], taker_buy_ratio=candle.get("taker_buy_ratio"), timestamp=latest_ts, candles=candle.get("candles"),
+                allow_missing_order_flow=True,
+            )
         ml_output = get_model_return_forecast(features=signals_output)
         current_tick = _persist_tick_and_predictions(session, candle, latest_ts, signals_output, ml_output, is_existing, existing, force)
 
@@ -822,23 +858,45 @@ def sync_hourly_quant_cycle(force: bool = False, candle: Optional[Dict[str, Any]
         decision, verdict, kelly = _run_council_and_save_audit(session, current_tick, candle, signals_output, ml_output, is_existing, force)
 
         print("[QUANT STAGE 5/5] Executing paper trading orders and updating portfolio ledger...", flush=True)
+        effective_action = decision
+        protective_exit_triggered = False
         if not (is_existing and already_executed):
-            effective_action = decision
             order_notes = f"Executed {decision} ({verdict}) at BTC ${candle['close']:,.2f}."
             if str(decision).upper() == "SELL":
                 try:
                     spot_guard = evaluate_spot_hold_until_profit_decision(
                         session=session, current_price=float(candle["close"]),
-                        predicted_direction=str(ml_output.get("direction", "DOWN")),
+                        predicted_direction=str(ml_output.get("direction") or "DOWN"),
                         proposed_action=decision, clears_hurdle=bool(ml_output.get("clears_hurdle", False)),
                     )
                     effective_action = spot_guard.get("final_spot_action", decision)
                     order_notes = spot_guard.get("reason", order_notes)
                 except Exception as spot_err:
                     sync_logger.warning("Spot hold guard failed; keeping council action: %s", spot_err)
+            elif ml_output.get("status") == "unavailable" or signals_output.get("order_flow_available") is False:
+                # Allow only the existing emergency stop-loss exit; never liquidate profitably or open trades on missing data
+                try:
+                    spot_guard = evaluate_spot_hold_until_profit_decision(
+                        session=session, current_price=float(candle["close"]),
+                        predicted_direction="UNAVAILABLE",
+                        proposed_action="HOLD", clears_hurdle=False,
+                    )
+                    if spot_guard.get("position_state") == "EMERGENCY_STOP_LOSS_EXIT":
+                        effective_action = "SELL"
+                        protective_exit_triggered = True
+                        order_notes = (
+                            "Protective stop-loss exit (forecast/order-flow unavailable; not a model SELL): "
+                            f"{spot_guard.get('reason', '')}"
+                        )
+                except Exception as spot_err:
+                    sync_logger.warning("Emergency stop-loss check failed; keeping HOLD: %s", spot_err)
             execute_paper_order(session=session, action=effective_action, current_price=candle["close"], kelly_fraction=kelly, notes=order_notes, tick_id=current_tick.id)
 
         summary = get_portfolio_summary(session, candle["close"])
+        if protective_exit_triggered:
+            return True, f"Recorded tick #{current_tick.id} at ${candle['close']:,.2f} (SELL protective stop-loss | Forecast unavailable)", summary
+        if ml_output.get("status") == "unavailable":
+            return True, f"Recorded tick #{current_tick.id} at ${candle['close']:,.2f} ({decision} | Forecast skipped: order-flow unavailable)", summary
         if is_existing and already_executed:
             return True, f"Updated forecast for existing tick #{current_tick.id} at ${candle['close']:,.2f} ({decision} | Trade deduplicated | No fees)", summary
         return True, f"Recorded tick #{current_tick.id} at ${candle['close']:,.2f} ({decision} | Kelly: {kelly*100:.1f}%)", summary
