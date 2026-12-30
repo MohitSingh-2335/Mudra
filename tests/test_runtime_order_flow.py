@@ -1,6 +1,5 @@
 import json
 import math
-import socket
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -9,7 +8,6 @@ from unittest.mock import MagicMock
 import numpy as np
 import pandas as pd
 import pytest
-import requests
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -25,14 +23,8 @@ from src.database import Base, CouncilAudit, MarketTick, ModelPrediction, PaperP
 
 @pytest.fixture(autouse=True)
 def _block_network_and_secrets(monkeypatch):
-    def _blocked(*args, **kwargs):
-        raise AssertionError("External network access is forbidden in isolated runtime order-flow tests.")
-
-    monkeypatch.setattr(socket, "create_connection", _blocked)
-    monkeypatch.setattr(socket.socket, "connect", _blocked)
-    monkeypatch.setattr(requests, "get", _blocked)
-    monkeypatch.setattr(requests, "post", _blocked)
-    for var in ("DATABASE_URL", "POSTGRES_URL", "NEON_DATABASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+    # Shared conftest.py enforces network guards and temp DATABASE_URL; clear ambient remote/LLM env vars
+    for var in ("POSTGRES_URL", "NEON_DATABASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
         monkeypatch.delenv(var, raising=False)
 
 
