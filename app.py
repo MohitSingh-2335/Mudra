@@ -57,15 +57,14 @@ from config import (
     ROUND_TRIP_FRICTION_PCT, TOTAL_FRICTION_PER_SIDE_PCT,
 )
 from src.ai.mcp_client import fetch_mcp_context
-from src.ai.rag import get_rag_agent, get_rag_collection, get_rag_cooldown_remaining_sec, get_rag_embedding_mode, query_similar_error_memories
-from src.ai.workflow import fetch_historical_candles, get_multi_model_consensus, run_trading_graph
+from src.ai.rag import get_rag_agent, query_similar_error_memories
+from src.ai.workflow import fetch_historical_candles, get_multi_model_consensus
 from src.database import (
     get_api_telemetry_breakdown, get_latest_council_audit,
     get_latest_hourly_postmortems, get_latest_market_ticks, get_model_reconciled_counts,
     get_portfolio_history, get_portfolio_kpis, get_reconciliation_history,
     get_reconciliation_kpis, test_connection,
 )
-from src.engine import sync_hourly_quant_cycle
 import src.feature_engineering as fe
 import src.model_loader as model_loader
 
@@ -1015,9 +1014,9 @@ def fetch_live_market_candles(symbol: str = "BTCUSDT") -> pd.DataFrame:
             except Exception:
                 pass
         return df
-    except Exception as exc:
+    except Exception:
         empty = pd.DataFrame()
-        empty.attrs["error"] = str(exc)
+        empty.attrs["error"] = "Market feed unavailable"
         return empty
 
 
@@ -1099,8 +1098,8 @@ def fetch_cloud_database_state():
             "postmortems": get_latest_hourly_postmortems(limit=3),
             "telemetry_breakdown": breakdown,
         }
-    except Exception as exc:
-        fallback["db_error"] = str(exc)
+    except Exception:
+        fallback["db_error"] = "Database unavailable"
         return fallback
 
 
@@ -1118,33 +1117,43 @@ def fetch_cached_mcp_context(limit: int = 3) -> Dict[str, Any]:
 
 @st.cache_data(ttl=900)
 def fetch_cached_rag_proof(query_text: str, n_results: int = 3) -> Dict[str, Any]:
-    # Query ChromaDB episodic memory and return real index counts or explicit error details.
+    # Public dashboard uses local zero-cost MiniLM embeddings only (never keyed Gemini embeddings).
     try:
-        rag_agent = get_rag_agent()
-        retrieved = query_similar_error_memories(query_text, n_results=n_results)
-        rag_col = getattr(rag_agent, "collection", None) or get_rag_collection()
+        rag_agent = get_rag_agent(allow_gemini=False)
+        rag_col = getattr(rag_agent, "local_collection", None)
         if not rag_col:
             return {
                 "available": False,
-                "error": getattr(rag_agent, "last_error", None) or "ChromaDB collection uninitialized.",
-                "neon_error": getattr(rag_agent, "last_neon_error", None),
+                "error": "Local RAG memory store unavailable.",
+                "neon_error": bool(getattr(rag_agent, "last_neon_error", None)),
+            }
+        if getattr(rag_agent, "last_error", None) is not None:
+            rag_agent.last_error = None
+        retrieved = query_similar_error_memories(query_text, n_results=n_results, allow_gemini=False)
+        if getattr(rag_agent, "last_error", None):
+            return {
+                "available": False,
+                "error": "Local RAG memory store unavailable.",
+                "neon_error": bool(getattr(rag_agent, "last_neon_error", None)),
             }
         total_docs = rag_col.count()
         all_ids = rag_col.get(include=[]).get("ids", [])
         neon_docs = len([i for i in all_ids if str(i).startswith(("neon_pred_", "reconciled_tick_"))])
+        local_fn = getattr(rag_agent, "embedding_fn", None)
+        local_mode = getattr(local_fn, "last_embedding_mode", "local_minilm")
         return {
             "available": True,
             "total_docs": total_docs,
             "neon_docs": neon_docs,
             "rule_docs": max(0, total_docs - neon_docs),
             "retrieved": retrieved,
-            "embedding_mode": get_rag_embedding_mode(),
-            "cooldown_remaining_sec": get_rag_cooldown_remaining_sec(),
-            "neon_error": getattr(rag_agent, "last_neon_error", None),
-            "rag_error": getattr(rag_agent, "last_error", None),
+            "embedding_mode": local_mode,
+            "cooldown_remaining_sec": 0,
+            "neon_error": bool(getattr(rag_agent, "last_neon_error", None)),
+            "rag_error": bool(getattr(rag_agent, "last_error", None)),
         }
-    except Exception as exc:
-        return {"available": False, "error": f"{type(exc).__name__}: {exc}"}
+    except Exception:
+        return {"available": False, "error": "Local RAG memory store unavailable."}
 
 
 # ---------------------------------------------------------------------------
@@ -1161,22 +1170,7 @@ db_state = fetch_cloud_database_state()
 st.sidebar.title("Mudra BTC AI Engine")
 st.sidebar.caption("Machine Learning & Agentic Forecasting")
 
-if st.sidebar.button("Run Hourly Ingestion & Prediction", use_container_width=True, help="Fetches newest candle from Binance Vision, executes active model inference, and stores prediction."):
-    with st.spinner("Executing quant cycle..."):
-        try:
-            synced, msg, _ = sync_hourly_quant_cycle(force=True)
-            if synced:
-                st.sidebar.success(msg)
-                st.cache_data.clear()
-                st.rerun()
-            else:
-                st.sidebar.info(msg)
-        except Exception as exc:
-            st.sidebar.error(f"Execution error: {exc}")
-
-if st.sidebar.button("Refresh Live Telemetry", use_container_width=True, help="Clears Streamlit cache and reloads live database and market data."):
-    st.cache_data.clear()
-    st.rerun()
+st.sidebar.caption("Public read-only view. Scheduled ingestion and paper trading run via the trusted hourly worker (`scripts/run_hourly_worker.py`).")
 
 st.sidebar.divider()
 st.sidebar.subheader("Live System Status")
@@ -1541,7 +1535,7 @@ with tab_ground_truth:
                                 })
                             render_postmortem_html_table(pm_rows)
                         elif pm.get("error_detail"):
-                            st.caption(f"Detail: {pm['error_detail']}")
+                            st.caption("Detail: Post-mortem generation unavailable.")
                 else:
                     st.info("No hourly post-mortem records found yet.")
         else:
@@ -1549,9 +1543,6 @@ with tab_ground_truth:
                 st.warning("Streamlit Cloud is currently reading from local fallback storage (0 records). To load all continuous ground-truth predictions from Neon PostgreSQL, add DATABASE_URL to your Streamlit Cloud Secrets.")
             else:
                 st.info("No historical reconciliation records found in database. Hourly worker logs will populate here continuously.")
-                if st.button("Reload Ground Truth Data", help="Clears local Streamlit cache and re-queries Neon PostgreSQL"):
-                    st.cache_data.clear()
-                    st.rerun()
 
 # Tab 3: Paper Portfolio & Charts
 with tab_portfolio:
@@ -1728,12 +1719,11 @@ with tab_agent:
                         st.caption("No episodic outcome memories matching query.")
                     if neon_docs == 0:
                         neon_err = rag_proof.get("neon_error")
-                        st.warning(f"0 Neon predictions indexed in ChromaDB ({neon_err})." if neon_err else "0 Neon predictions indexed in ChromaDB yet.")
+                        st.warning("0 Neon predictions indexed in ChromaDB (database fetch unavailable)." if neon_err else "0 Neon predictions indexed in ChromaDB yet.")
             else:
-                err_msg = rag_proof.get("error") or "ChromaDB collection unavailable."
-                st.error(f"ChromaDB Episodic RAG unavailable: {err_msg}")
-        except Exception as rag_exc:
-            st.error(f"ChromaDB Episodic RAG failed: {type(rag_exc).__name__}: {rag_exc}")
+                st.error("ChromaDB Episodic RAG unavailable: Local RAG memory store unavailable.")
+        except Exception:
+            st.error("ChromaDB Episodic RAG unavailable.")
 
         live_council = st.session_state.get("council_state")
         audit_data = db_state.get("latest_audit") or {}
@@ -1778,15 +1768,8 @@ with tab_agent:
             if forecast_result is not None:
                 st.info(f"**Market Features Analyzed:** Volatility Spread: `{forecast_result['spread_pct']:.2f}%` | 1h Price Range: `${forecast_result['candle_range_usd']:,.2f}` | Expected Return: `{forecast_result['pred_ret_pct']:+.2f}%`")
         with r_col2:
-            can_deliberate = current_price is not None and forecast_result is not None
-            if st.button("Run Live Multi-Agent Deliberation Now", use_container_width=True, disabled=not can_deliberate, help="Executes LangGraph agentic loop across Strategist, Risk Critic, ChromaDB memory, and Execution agents."):
-                with st.spinner("Deliberating through LangGraph council..."):
-                    m_data, t_data, f_data = build_live_council_payload(current_price, forecast_result, live_market_df)
-                    res = run_trading_graph("BTCUSDT", current_price, m_data, t_data, f_data, use_llm=True)
-                    st.session_state["council_state"] = res
-                    st.success("Council Deliberation Complete!")
-                    st.rerun()
-            if isinstance(live_council, dict) and live_council:
-                if st.button("Reset to Latest Hourly Audit", use_container_width=True):
-                    st.session_state.pop("council_state", None)
-                    st.rerun()
+            st.info(
+                "Read-only public dashboard: live keyed Gemini deliberations are disabled here. "
+                "Hourly rule-engine audits run via `scripts/run_hourly_worker.py` (`use_llm=False`); "
+                "on-demand LLM calls require the authenticated API (`MUDRA_API_TOKEN`) or local CLI."
+            )
