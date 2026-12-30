@@ -1,7 +1,6 @@
 # tests/test_temporal_evaluation.py
 """Isolated regression tests for temporal splitting, CV gap, and 1-hour target alignment."""
 
-import socket
 from pathlib import Path
 
 import numpy as np
@@ -25,14 +24,7 @@ from src.model_training import objective_classifier, objective_regressor
 
 @pytest.fixture(autouse=True)
 def _block_network_and_secrets(monkeypatch):
-    # Python-level guard blocking outbound sockets, requests.get, and ambient DB/LLM env vars
-    def _blocked(*args, **kwargs):
-        raise RuntimeError("External network access is blocked in isolated temporal tests.")
-
-    monkeypatch.setattr(socket, "create_connection", _blocked)
-    monkeypatch.setattr(socket.socket, "connect", _blocked)
-    monkeypatch.setattr("requests.get", _blocked)
-    monkeypatch.delenv("DATABASE_URL", raising=False)
+    # Shared conftest.py enforces network guards and temp DATABASE_URL; clear ambient remote/LLM env vars
     monkeypatch.delenv("POSTGRES_URL", raising=False)
     monkeypatch.delenv("NEON_DATABASE_URL", raising=False)
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
