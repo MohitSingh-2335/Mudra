@@ -173,12 +173,14 @@ class MarketKnowledgeRAG:
         cooldown_sec: int = CHROMA_GEMINI_COOLDOWN_SEC,
         hydrate_interval_sec: int = DEFAULT_HYDRATE_INTERVAL_SEC,
         default_hydrate_limit: int = DEFAULT_HYDRATE_LIMIT,
+        allow_gemini_embeddings: bool = True,
     ):
         self.has_chroma, self.client, self.collection, self.local_collection, self._gemini_collection = False, None, None, None, None
         self._gemini_collection_name = gemini_collection_name
         self._cooldown_sec = max(1, int(cooldown_sec))
         self._hydrate_interval_sec = max(60, int(hydrate_interval_sec))
         self._default_hydrate_limit = max(1, min(int(default_hydrate_limit), 300))
+        self._allow_gemini = bool(allow_gemini_embeddings)
         self.gemini_cooldown_until, self._last_gemini_sync, self._last_local_sync = 0.0, None, None
         self.last_error: Optional[str] = None
         self.last_neon_error: Optional[str] = None
@@ -223,8 +225,9 @@ class MarketKnowledgeRAG:
     def _needs_sync(self, last_sync: Optional[float]) -> bool:
         return last_sync is None or (time.time() - last_sync) >= self._hydrate_interval_sec
 
-    def _can_try_gemini(self) -> bool:
-        if not self.has_chroma or self.client is None or _is_test_blocked() or time.time() < self.gemini_cooldown_until:
+    def _can_try_gemini(self, allow_gemini: Optional[bool] = None) -> bool:
+        effective_allow = self._allow_gemini if allow_gemini is None else bool(allow_gemini)
+        if not effective_allow or not self.has_chroma or self.client is None or _is_test_blocked() or time.time() < self.gemini_cooldown_until:
             return False
         from src.ai.llm import _get_gemini_api_key
         return bool(_get_gemini_api_key())
@@ -255,7 +258,7 @@ class MarketKnowledgeRAG:
             logger.warning("Neon RAG fetch failed: %s", exc)
             return None
 
-    def hydrate_from_neon(self, limit: Optional[int] = None) -> int:
+    def hydrate_from_neon(self, limit: Optional[int] = None, allow_gemini: Optional[bool] = None) -> int:
         if _is_test_blocked() or not self.has_chroma:
             return 0
         records = self._sync_neon_records(self._default_hydrate_limit if limit is None else max(1, int(limit)))
@@ -263,7 +266,7 @@ class MarketKnowledgeRAG:
             return 0
         ids, docs, metas = records
 
-        if self._can_try_gemini():
+        if self._can_try_gemini(allow_gemini=allow_gemini):
             try:
                 g_col = self._get_gemini_collection()
                 # Cap Gemini cold-start indexing to <=80 rows (8 rules + 80 docs < 100/min free-tier quota)
@@ -289,16 +292,16 @@ class MarketKnowledgeRAG:
         self.collection, self._active_mode, self.last_error = self.local_collection, self.embedding_fn.last_embedding_mode, None
         return added
 
-    def _query_raw(self, query_text: str, n_results: int = 3, where: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    def _query_raw(self, query_text: str, n_results: int = 3, where: Optional[Dict[str, Any]] = None, allow_gemini: Optional[bool] = None) -> Dict[str, Any]:
         kwargs: Dict[str, Any] = {"query_texts": [query_text], "n_results": n_results}
         if where:
             kwargs["where"] = where
 
-        if self._can_try_gemini():
+        if self._can_try_gemini(allow_gemini=allow_gemini):
             try:
                 g_col = self._get_gemini_collection()
                 if self._needs_sync(self._last_gemini_sync):
-                    self.hydrate_from_neon()
+                    self.hydrate_from_neon(allow_gemini=allow_gemini)
                 self.collection, self._active_mode = g_col, "gemini-embedding-001"
                 return g_col.query(**kwargs)
             except Exception as exc:
@@ -311,14 +314,16 @@ class MarketKnowledgeRAG:
             self._last_local_sync = time.time()
 
         self.collection = self.local_collection
+        if self.local_collection is None:
+            raise RuntimeError("Local RAG collection unavailable.")
         res = self.local_collection.query(**kwargs)
         self._active_mode = self.embedding_fn.last_embedding_mode
         return res
 
-    def retrieve_market_context(self, query: str, n_results: int = 3) -> List[str]:
-        if self.has_chroma and self.local_collection is not None:
+    def retrieve_market_context(self, query: str, n_results: int = 3, allow_gemini: Optional[bool] = None) -> List[str]:
+        if self.has_chroma and (self.local_collection is not None or self._can_try_gemini(allow_gemini=allow_gemini)):
             try:
-                docs = self._query_raw(query, n_results=n_results).get("documents", [[]])[0]
+                docs = self._query_raw(query, n_results=n_results, allow_gemini=allow_gemini).get("documents", [[]])[0]
                 if docs:
                     return docs
             except Exception as exc:
@@ -379,11 +384,11 @@ class MarketKnowledgeRAG:
     def cooldown_remaining_sec(self) -> int:
         return max(0, int(self.gemini_cooldown_until - time.time()))
 
-    def query_memories(self, query_text: str, n_results: int = 3, where: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    def query_memories(self, query_text: str, n_results: int = 3, where: Optional[Dict[str, Any]] = None, allow_gemini: Optional[bool] = None) -> List[Dict[str, Any]]:
         if not self.has_chroma or self.local_collection is None:
             return []
         try:
-            res = self._query_raw(query_text, n_results=n_results, where=where)
+            res = self._query_raw(query_text, n_results=n_results, where=where, allow_gemini=allow_gemini)
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
             logger.warning("RAG memory query failed: %s", exc)
@@ -402,21 +407,25 @@ class MarketKnowledgeRAG:
 _rag_instance: Optional[MarketKnowledgeRAG] = None
 
 
-def get_rag_agent() -> MarketKnowledgeRAG:
+def get_rag_agent(allow_gemini: Optional[bool] = None) -> MarketKnowledgeRAG:
     global _rag_instance
     if _rag_instance is None:
-        _rag_instance = MarketKnowledgeRAG()
+        # Keep singleton neutral and apply embedding permissions strictly per call
+        _rag_instance = MarketKnowledgeRAG(allow_gemini_embeddings=True)
         if not _is_test_blocked():
-            _rag_instance.hydrate_from_neon()
+            _rag_instance.hydrate_from_neon(allow_gemini=allow_gemini)
     elif not _is_test_blocked():
-        active_ts = _rag_instance._last_gemini_sync if _rag_instance._can_try_gemini() else _rag_instance._last_local_sync
+        active_ts = _rag_instance._last_gemini_sync if _rag_instance._can_try_gemini(allow_gemini=allow_gemini) else _rag_instance._last_local_sync
         if _rag_instance._needs_sync(active_ts):
-            _rag_instance.hydrate_from_neon()
+            _rag_instance.hydrate_from_neon(allow_gemini=allow_gemini)
     return _rag_instance
 
 
-def get_rag_collection():
-    return getattr(get_rag_agent(), "collection", None)
+def get_rag_collection(allow_gemini: Optional[bool] = None):
+    agent = get_rag_agent(allow_gemini=allow_gemini)
+    if allow_gemini is False:
+        return getattr(agent, "local_collection", None)
+    return getattr(agent, "collection", None)
 
 
 def index_reconciled_outcome_memory(
@@ -431,8 +440,10 @@ def index_reconciled_outcome_memory(
     )
 
 
-def query_similar_error_memories(query_text: str, n_results: int = 3) -> List[Dict[str, Any]]:
-    return get_rag_agent().query_memories(query_text=query_text, n_results=n_results, where={"type": "episodic_outcome"})
+def query_similar_error_memories(query_text: str, n_results: int = 3, allow_gemini: Optional[bool] = None) -> List[Dict[str, Any]]:
+    return get_rag_agent(allow_gemini=allow_gemini).query_memories(
+        query_text=query_text, n_results=n_results, where={"type": "episodic_outcome"}, allow_gemini=allow_gemini,
+    )
 
 
 def get_rag_embedding_mode() -> str:
