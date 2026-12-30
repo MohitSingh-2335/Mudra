@@ -10,10 +10,22 @@ from config import APP_VERSION, CLASSIFIER_FEATURES, FEATURED_BTC_DATA_PATH, REG
 from src.api import ACTIVE_MODEL_VERSION, app as fastapi_app
 
 
+TEST_API_TOKEN = "synthetic-test-api-token"
+
+
 @pytest.fixture(scope="session")
 def client():
-    with TestClient(fastapi_app) as test_client:
-        yield test_client
+    old_token = os.environ.get("MUDRA_API_TOKEN")
+    os.environ["MUDRA_API_TOKEN"] = TEST_API_TOKEN
+    try:
+        with TestClient(fastapi_app) as test_client:
+            test_client.headers.update({"Authorization": f"Bearer {TEST_API_TOKEN}"})
+            yield test_client
+    finally:
+        if old_token is None:
+            os.environ.pop("MUDRA_API_TOKEN", None)
+        else:
+            os.environ["MUDRA_API_TOKEN"] = old_token
 
 
 @pytest.fixture(scope="session")
@@ -166,10 +178,10 @@ def test_summarize_telemetry_breakdown_aggregates_cleanly():
 
 def test_fetch_cached_rag_proof_surfaces_errors_honestly(monkeypatch):
     app.fetch_cached_rag_proof.clear()
-    monkeypatch.setattr(app, "get_rag_agent", lambda: (_ for _ in ()).throw(RuntimeError("Chroma index corrupted")))
+    monkeypatch.setattr(app, "get_rag_agent", lambda allow_gemini=None: (_ for _ in ()).throw(RuntimeError("Chroma index corrupted")))
     err_res = app.fetch_cached_rag_proof("test query", n_results=3)
     assert err_res["available"] is False
-    assert "Chroma index corrupted" in err_res["error"]
+    assert err_res["error"] == "Local RAG memory store unavailable."
 
     class _FakeCol:
         def count(self):
@@ -179,17 +191,17 @@ def test_fetch_cached_rag_proof_surfaces_errors_honestly(monkeypatch):
             return {"ids": ["taker_ratio", "neon_pred_1", "reconciled_tick_2"]}
 
     class _FakeAgent:
+        local_collection = _FakeCol()
         collection = _FakeCol()
+        embedding_mode = "local_minilm"
         last_error = None
         last_neon_error = None
 
     app.fetch_cached_rag_proof.clear()
-    monkeypatch.setattr(app, "get_rag_agent", lambda: _FakeAgent())
-    monkeypatch.setattr(app, "query_similar_error_memories", lambda q, n_results=3: [{"document": "sample outcome"}])
-    monkeypatch.setattr(app, "get_rag_embedding_mode", lambda: "gemini-embedding-001")
-    monkeypatch.setattr(app, "get_rag_cooldown_remaining_sec", lambda: 0)
+    monkeypatch.setattr(app, "get_rag_agent", lambda allow_gemini=None: _FakeAgent())
+    monkeypatch.setattr(app, "query_similar_error_memories", lambda q, n_results=3, allow_gemini=None: [{"document": "sample outcome"}])
     ok_res = app.fetch_cached_rag_proof("test query", n_results=3)
-    assert ok_res["available"] is True and ok_res["neon_docs"] == 2 and ok_res["rule_docs"] == 8
+    assert ok_res["available"] is True and ok_res["neon_docs"] == 2 and ok_res["rule_docs"] == 8 and ok_res["embedding_mode"] == "local_minilm"
 
 
 def test_app_generate_registered_model_forecast_asymmetric_schemas():
