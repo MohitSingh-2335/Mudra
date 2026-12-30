@@ -1,9 +1,287 @@
-from typing import Any, Union
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
 import ta
 
-from config import CLASSIFIER_FEATURES, REGRESSOR_FEATURES
+from config import BTCUSDT_1H_CSV, CLASSIFIER_FEATURES, FEATURED_BTC_DATA_PATH, REGRESSOR_FEATURES
+
+CANONICAL_EVAL_START_TS = "2025-09-17T19:00:00Z"
+TARGET_COLUMNS = ("Target_Close", "Target_Return", "Target_Movement")
+
+
+def resolve_eval_start_ts(
+    data_path: Union[str, Path],
+    eval_start_ts: Optional[Union[str, pd.Timestamp]] = None,
+) -> Optional[Union[str, pd.Timestamp]]:
+    """Returns explicit benchmark boundary for canonical datasets, keeping ratio splits for generic data."""
+    if eval_start_ts is not None:
+        return eval_start_ts
+    resolved = Path(data_path).resolve()
+    canonical_paths = {Path(BTCUSDT_1H_CSV).resolve(), Path(FEATURED_BTC_DATA_PATH).resolve()}
+    return CANONICAL_EVAL_START_TS if resolved in canonical_paths else None
+
+
+def filter_valid_precomputed_targets(
+    df: pd.DataFrame,
+    raw_candles_df: Optional[pd.DataFrame] = None,
+    raw_data_path: Optional[Union[str, Path]] = None,
+    timestamp_col: str = "timestamp",
+    horizon_hours: int = 1,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Validates precomputed training targets in memory against original candle timestamps."""
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        raise ValueError("Input dataset for target validation cannot be empty.")
+    if timestamp_col not in df.columns:
+        raise ValueError(f"Timestamp column '{timestamp_col}' is required to verify precomputed targets.")
+    missing_targets = [c for c in TARGET_COLUMNS if c not in df.columns]
+    if missing_targets:
+        raise ValueError(f"Missing required precomputed target columns: {missing_targets}.")
+    if "close" not in df.columns:
+        raise ValueError("Column 'close' is required to verify precomputed targets.")
+    if horizon_hours < 1:
+        raise ValueError(f"horizon_hours must be >= 1, got {horizon_hours}.")
+
+    # Require original candle evidence; never infer target validity from filtered feature gaps
+    if raw_candles_df is None:
+        if raw_data_path is None:
+            raise ValueError(
+                "Original candle evidence (raw_candles_df or raw_data_path) is required "
+                "to verify precomputed targets."
+            )
+        raw_path_obj = Path(raw_data_path)
+        if not raw_path_obj.is_file():
+            raise FileNotFoundError(f"Original candle file not found for target validation: {raw_path_obj}")
+        raw_candles_df = pd.read_csv(raw_path_obj)
+
+    if timestamp_col not in raw_candles_df.columns or "close" not in raw_candles_df.columns:
+        raise ValueError(f"Original candles must include '{timestamp_col}' and 'close' columns.")
+
+    raw_ts_raw = raw_candles_df[timestamp_col]
+    try:
+        raw_ts = pd.to_datetime(raw_ts_raw, format="%Y:%m:%d %H:%M:%S", utc=True)
+    except (ValueError, TypeError):
+        raw_ts = pd.to_datetime(raw_ts_raw, utc=True, errors="coerce")
+    if raw_ts.isna().any():
+        raise ValueError("Invalid or missing timestamps found in original candle source.")
+    if raw_ts.duplicated().any():
+        raise ValueError("Duplicate timestamps found in original candle source.")
+    raw_closes = pd.to_numeric(raw_candles_df["close"], errors="coerce")
+    raw_close_map = {t: float(c) for t, c in zip(raw_ts, raw_closes) if pd.notna(c) and float(c) > 0.0}
+
+    ts_utc = pd.to_datetime(df[timestamp_col], utc=True, errors="coerce")
+    if ts_utc.isna().any():
+        raise ValueError(f"Invalid or missing timestamps found in column '{timestamp_col}'.")
+    if ts_utc.duplicated().any():
+        raise ValueError(f"Duplicate timestamps found in column '{timestamp_col}'.")
+
+    order = np.argsort(ts_utc.to_numpy(), kind="mergesort") if not ts_utc.is_monotonic_increasing else np.arange(len(df))
+    sorted_df = df.iloc[order].copy().reset_index(drop=True)
+    ts_utc = ts_utc.iloc[order].reset_index(drop=True)
+
+    curr_close = pd.to_numeric(sorted_df["close"], errors="coerce")
+    tgt_close = pd.to_numeric(sorted_df["Target_Close"], errors="coerce")
+    tgt_ret = pd.to_numeric(sorted_df["Target_Return"], errors="coerce")
+    tgt_mov = pd.to_numeric(sorted_df["Target_Movement"], errors="coerce")
+    expected_close = (ts_utc + pd.Timedelta(hours=horizon_hours)).map(raw_close_map)
+
+    valid_mask = pd.Series(True, index=sorted_df.index)
+    excluded_ts: List[str] = []
+    reasons: Dict[str, int] = {}
+
+    for idx in sorted_df.index:
+        reason = None
+        cc = curr_close.iloc[idx]
+        tc = tgt_close.iloc[idx]
+        tr = tgt_ret.iloc[idx]
+        tm = tgt_mov.iloc[idx]
+        ec = expected_close.iloc[idx]
+        if pd.isna(cc) or not np.isfinite(cc) or float(cc) <= 0.0:
+            reason = "invalid_close"
+        elif pd.isna(tc) or pd.isna(tr) or pd.isna(tm) or not (np.isfinite(tc) and np.isfinite(tr) and np.isfinite(tm)):
+            reason = "non_finite_target"
+        elif pd.isna(ec):
+            reason = "missing_next_candle"
+        elif not np.isclose(float(tc), float(ec), rtol=1e-5, atol=1e-4):
+            reason = "target_close_mismatch"
+        elif not np.isclose(float(tr), (float(ec) / float(cc)) - 1.0, rtol=1e-5, atol=1e-6):
+            reason = "target_return_mismatch"
+        elif float(tm) not in (0.0, 1.0) or int(float(tm)) != (1 if float(ec) > float(cc) else 0):
+            reason = "target_movement_mismatch"
+        if reason is not None:
+            valid_mask.iloc[idx] = False
+            excluded_ts.append(str(sorted_df[timestamp_col].iloc[idx]))
+            reasons[reason] = reasons.get(reason, 0) + 1
+
+    eligible_df = sorted_df.loc[valid_mask].copy().reset_index(drop=True)
+    if eligible_df.empty:
+        raise ValueError("No eligible rows remained after precomputed target validation.")
+    eligible_df["Target_Movement"] = eligible_df["Target_Movement"].astype(int)
+    summary: Dict[str, Any] = {
+        "input_rows": int(len(sorted_df)),
+        "eligible_rows": int(len(eligible_df)),
+        "excluded_rows": int(len(excluded_ts)),
+        "excluded_timestamps": excluded_ts,
+        "reasons": reasons,
+        "horizon_hours": horizon_hours,
+    }
+    return eligible_df, summary
+
+
+def chronological_split_with_purge(
+    df: pd.DataFrame,
+    split_ratio: float = 0.8,
+    purge_hours: int = 1,
+    horizon_hours: int = 1,
+    eval_start_ts: Optional[Union[str, pd.Timestamp]] = None,
+    min_samples_per_split: int = 1,
+    timestamp_col: str = "timestamp",
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
+    """Splits a time-series DataFrame chronologically with a conservative boundary purge."""
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        raise ValueError("Input dataset for chronological split cannot be empty.")
+    if timestamp_col not in df.columns:
+        raise KeyError(f"Timestamp column '{timestamp_col}' missing from dataset.")
+    if not (0.0 < split_ratio < 1.0):
+        raise ValueError(f"split_ratio must be strictly between 0.0 and 1.0, got {split_ratio}.")
+    if horizon_hours < 1 or purge_hours < horizon_hours:
+        raise ValueError(
+            f"purge_hours ({purge_hours}) must be >= horizon_hours ({horizon_hours}) >= 1 "
+            "to keep training label endpoints strictly before evaluation."
+        )
+    if min_samples_per_split < 1:
+        raise ValueError(f"min_samples_per_split must be >= 1, got {min_samples_per_split}.")
+
+    # Parse timestamps in UTC for deterministic sorting and leakage checks
+    try:
+        ts_utc = pd.to_datetime(df[timestamp_col], utc=True, errors="coerce")
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid timestamp values in column '{timestamp_col}': {exc}") from exc
+    if ts_utc.isna().any():
+        raise ValueError(f"Invalid or missing timestamps found in column '{timestamp_col}'.")
+    if ts_utc.duplicated().any():
+        raise ValueError(f"Duplicate timestamps found in column '{timestamp_col}'.")
+
+    # Sort unsorted inputs chronologically without random shuffling
+    if not ts_utc.is_monotonic_increasing:
+        order = np.argsort(ts_utc.to_numpy(), kind="mergesort")
+        sorted_df = df.iloc[order].reset_index(drop=True)
+        ts_utc = ts_utc.iloc[order].reset_index(drop=True)
+    else:
+        sorted_df = df.reset_index(drop=True)
+        ts_utc = ts_utc.reset_index(drop=True)
+
+    n_total = len(sorted_df)
+    if eval_start_ts is not None:
+        # Timestamp mode preserves one canonical benchmark boundary across feature schemas
+        boundary_utc = pd.to_datetime(eval_start_ts, utc=True, errors="coerce")
+        if pd.isna(boundary_utc):
+            raise ValueError(f"Invalid eval_start_ts value: {eval_start_ts!r}.")
+        label_end_limit = boundary_utc - pd.Timedelta(hours=max(purge_hours, horizon_hours))
+        train_mask = ts_utc < label_end_limit
+        purge_mask = (ts_utc >= label_end_limit) & (ts_utc < boundary_utc)
+        test_mask = ts_utc >= boundary_utc
+        train_df = sorted_df.loc[train_mask].copy().reset_index(drop=True)
+        purge_df = sorted_df.loc[purge_mask].copy().reset_index(drop=True)
+        test_df = sorted_df.loc[test_mask].copy().reset_index(drop=True)
+        train_ts_utc = ts_utc.loc[train_mask].reset_index(drop=True)
+        test_ts_utc = ts_utc.loc[test_mask].reset_index(drop=True)
+        split_mode = "timestamp"
+        split_idx = int(len(train_df))
+    else:
+        # Ratio mode treats split_idx as the first excluded purge row (e.g. 27,992 on 34,991 rows)
+        if n_total < (2 * min_samples_per_split + purge_hours):
+            raise ValueError(
+                f"Insufficient rows ({n_total}) for min_samples_per_split={min_samples_per_split} "
+                f"and purge_hours={purge_hours}."
+            )
+        split_idx = int(n_total * split_ratio)
+        if split_idx < min_samples_per_split or (n_total - split_idx - purge_hours) < min_samples_per_split:
+            raise ValueError(
+                f"Split index {split_idx} leaves fewer than {min_samples_per_split} rows in train or evaluation."
+            )
+        train_df = sorted_df.iloc[:split_idx].copy().reset_index(drop=True)
+        purge_df = sorted_df.iloc[split_idx : split_idx + purge_hours].copy().reset_index(drop=True)
+        test_df = sorted_df.iloc[split_idx + purge_hours :].copy().reset_index(drop=True)
+        train_ts_utc = ts_utc.iloc[:split_idx].reset_index(drop=True)
+        test_ts_utc = ts_utc.iloc[split_idx + purge_hours :].reset_index(drop=True)
+        split_mode = "ratio"
+
+    if len(train_df) < min_samples_per_split or len(test_df) < min_samples_per_split:
+        raise ValueError(
+            f"Partition below min_samples_per_split={min_samples_per_split}: "
+            f"train={len(train_df)}, test={len(test_df)}."
+        )
+
+    # Confirm every training T+horizon label endpoint strictly precedes the first evaluation candle
+    train_max_label_end_utc = train_ts_utc.iloc[-1] + pd.Timedelta(hours=horizon_hours)
+    test_min_ts_utc = test_ts_utc.iloc[0]
+    if train_max_label_end_utc >= test_min_ts_utc:
+        raise ValueError(
+            f"Temporal purge violation: train max label endpoint ({train_max_label_end_utc}) "
+            f">= evaluation start ({test_min_ts_utc})."
+        )
+
+    summary: Dict[str, Any] = {
+        "split_mode": split_mode,
+        "split_ratio": split_ratio if split_mode == "ratio" else None,
+        "split_idx": split_idx,
+        "purge_hours": purge_hours,
+        "horizon_hours": horizon_hours,
+        "train_count": int(len(train_df)),
+        "train_start_ts": str(train_df[timestamp_col].iloc[0]),
+        "train_end_ts": str(train_df[timestamp_col].iloc[-1]),
+        "train_max_label_end_ts": train_max_label_end_utc.isoformat(),
+        "purge_count": int(len(purge_df)),
+        "purge_timestamps": [str(x) for x in purge_df[timestamp_col].tolist()],
+        "test_count": int(len(test_df)),
+        "test_start_ts": str(test_df[timestamp_col].iloc[0]),
+        "test_end_ts": str(test_df[timestamp_col].iloc[-1]),
+    }
+    return train_df, purge_df, test_df, summary
+
+
+def validate_cv_splits(
+    timestamps: pd.Series,
+    splits: Iterable[Tuple[np.ndarray, np.ndarray]],
+    horizon_hours: int = 1,
+) -> List[Dict[str, Any]]:
+    """Checks that each CV fold's training label endpoints strictly precede validation features."""
+    if horizon_hours < 1:
+        raise ValueError(f"horizon_hours must be >= 1, got {horizon_hours}.")
+    ts_utc = pd.to_datetime(timestamps, utc=True, errors="coerce")
+    if ts_utc.isna().any():
+        raise ValueError("Invalid or missing timestamps supplied for CV validation.")
+    if ts_utc.duplicated().any():
+        raise ValueError("Duplicate timestamps supplied for CV validation.")
+    if not ts_utc.is_monotonic_increasing:
+        raise ValueError("CV timestamps must be sorted chronologically before splitting.")
+
+    ts_reset = ts_utc.reset_index(drop=True)
+    fold_summaries: List[Dict[str, Any]] = []
+    for fold_num, (tr_idx, val_idx) in enumerate(splits):
+        if len(tr_idx) == 0 or len(val_idx) == 0:
+            raise ValueError(f"CV fold {fold_num} contains an empty train or validation split.")
+        if int(np.max(tr_idx)) >= int(np.min(val_idx)):
+            raise ValueError(f"CV fold {fold_num} violates chronological index ordering.")
+        train_end_ts = ts_reset.iloc[int(np.max(tr_idx))]
+        val_start_ts = ts_reset.iloc[int(np.min(val_idx))]
+        label_end_ts = train_end_ts + pd.Timedelta(hours=horizon_hours)
+        if label_end_ts >= val_start_ts:
+            raise ValueError(
+                f"CV fold {fold_num} violates temporal purge: train label endpoint "
+                f"({label_end_ts}) >= validation start ({val_start_ts})."
+            )
+        fold_summaries.append({
+            "fold": fold_num,
+            "train_count": int(len(tr_idx)),
+            "val_count": int(len(val_idx)),
+            "gap_rows": int(np.min(val_idx)) - int(np.max(tr_idx)) - 1,
+            "train_end_ts": train_end_ts.isoformat(),
+            "train_max_label_end_ts": label_end_ts.isoformat(),
+            "val_start_ts": val_start_ts.isoformat(),
+        })
+    return fold_summaries
 
 
 def create_features(df: pd.DataFrame, drop_na: bool = True, is_training: bool = True) -> pd.DataFrame:
@@ -16,6 +294,19 @@ def create_features(df: pd.DataFrame, drop_na: bool = True, is_training: bool = 
         except (ValueError, TypeError):
             df["timestamp"] = pd.to_datetime(df["timestamp"])
 
+    # Require timestamp evidence during training so 1-hour target consecutiveness cannot be bypassed
+    if is_training:
+        if "timestamp" not in df.columns:
+            raise ValueError("Timestamp column 'timestamp' is required when is_training=True to validate 1-hour targets.")
+        ts_check = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+        if ts_check.isna().any():
+            raise ValueError("Invalid or missing timestamps encountered during training feature generation.")
+        if ts_check.duplicated().any():
+            raise ValueError("Duplicate timestamps encountered during training feature generation.")
+        if not ts_check.is_monotonic_increasing:
+            order = np.argsort(ts_check.to_numpy(), kind="mergesort")
+            df = df.iloc[order].reset_index(drop=True)
+
     df["Price Change"] = df["close"] - df["open"]
     df["Volatility"] = (df["high"] - df["low"]) / df["open"]
     df["high_low_ratio"] = df["high"] / df["low"]
@@ -26,11 +317,19 @@ def create_features(df: pd.DataFrame, drop_na: bool = True, is_training: bool = 
     df["rolling_max_6h"] = df["close"].rolling(6).max()
     df["rolling_min_6h"] = df["close"].rolling(6).min()
 
-    # Forward targets disabled during live inference to enforce zero leakage
+    # Forward 1-hour targets disabled during live inference to enforce zero leakage
     if is_training:
-        df["Target_Close"] = df["close"].shift(-1)
-        df["Target_Movement"] = (df["close"].shift(-1) > df["close"]).astype(int)
-        df["Target_Return"] = df["close"].shift(-1) / df["close"] - 1.0
+        next_close = df["close"].shift(-1)
+        valid_next = next_close.notna() & df["close"].notna() & (df["close"] > 0)
+        if "timestamp" in df.columns:
+            # Build 1-hour labels only when the next candle is exactly 1 hour later
+            ts_utc = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+            is_next_1h = (ts_utc.shift(-1) - ts_utc) == pd.Timedelta(hours=1)
+            valid_next = valid_next & is_next_1h
+        df["Target_Close"] = next_close.where(valid_next, np.nan)
+        df["Target_Return"] = (next_close / df["close"] - 1.0).where(valid_next, np.nan)
+        # Keep missing/invalid movement targets as NaN rather than silently labeling class 0
+        df["Target_Movement"] = np.where(valid_next, (next_close > df["close"]).astype(float), np.nan)
 
     df["vol_1h"] = df["high"] - df["low"]
     df["vol_mean_6h"] = df["vol_1h"].rolling(6).mean()
@@ -121,7 +420,12 @@ def create_features(df: pd.DataFrame, drop_na: bool = True, is_training: bool = 
     df["volume_ratio_6h_24h"] = (df["volume"].rolling(6).mean() / (df["volume"].rolling(24).mean() + 1e-8)).fillna(1.0)
 
     df = df.replace([np.inf, -np.inf], np.nan)
-    return df.dropna().reset_index(drop=True) if drop_na else df
+    if drop_na:
+        out = df.dropna().reset_index(drop=True)
+        if is_training and "Target_Movement" in out.columns and not out.empty:
+            out["Target_Movement"] = out["Target_Movement"].astype(int)
+        return out
+    return df
 
 
 def extract_features_for_inference(df: pd.DataFrame) -> dict:
