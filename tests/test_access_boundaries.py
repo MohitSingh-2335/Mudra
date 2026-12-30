@@ -1,12 +1,10 @@
 import ast
 import importlib
 from pathlib import Path
-import socket
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-import requests
 from fastapi.testclient import TestClient
 
 import src.ai.llm as ai_llm
@@ -19,26 +17,8 @@ SYNTHETIC_TOKEN = "synthetic-bearer-token-for-tests-only"
 
 @pytest.fixture(autouse=True)
 def _isolate_env_and_network(monkeypatch):
-    real_connect = socket.socket.connect
-    real_socketpair = socket.socketpair
-
-    def _blocked(*args, **kwargs):
-        raise AssertionError("External network call blocked in access boundary tests.")
-
-    def _safe_socketpair(*args, **kwargs):
-        # Allow Windows asyncio ProactorEventLoop self-pipe while blocking all other socket connects
-        monkeypatch.setattr(socket.socket, "connect", real_connect)
-        try:
-            return real_socketpair(*args, **kwargs)
-        finally:
-            monkeypatch.setattr(socket.socket, "connect", _blocked)
-
-    monkeypatch.setattr(socket, "create_connection", _blocked)
-    monkeypatch.setattr(socket.socket, "connect", _blocked)
-    monkeypatch.setattr(socket, "socketpair", _safe_socketpair)
-    monkeypatch.setattr(requests, "get", _blocked)
-    monkeypatch.setattr(requests, "post", _blocked)
-    for var in ("DATABASE_URL", "POSTGRES_URL", "NEON_DATABASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+    # Shared conftest.py enforces thread-safe socket guards and temp DATABASE_URL; clear ambient remote/LLM env vars
+    for var in ("POSTGRES_URL", "NEON_DATABASE_URL", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
         monkeypatch.delenv(var, raising=False)
 
 
