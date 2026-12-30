@@ -104,7 +104,7 @@ REGRESSOR_MODEL_SHA256: str = "b44fba18cf2c7b51e3297e83a946d869392803a267e951a5e
 CLASSIFIER_MODEL_SHA256: str = "df139c1018ed5025b1444d6597c3d98b4d7c377a898487268d18e58d253ae684"
 
 THRESHOLD_SWEEP = str(BASE_DIR / "data" / "results" / "threshold_sweep.csv")
-BTCUSDT_1H_CSV = str(BASE_DIR / "data" / "raw" / "BTCUSDT-1H.csv")
+BTCUSDT_1H_CSV = os.getenv("BTCUSDT_1H_CSV") or str(BASE_DIR / "data" / "raw" / "BTCUSDT-1H.csv")
 FEATURED_BTC_DATA_PATH = str(BASE_DIR / "data" / "processed" / "featured_btc_data.csv")
 
 MLFLOW_TRACKING_URI = os.getenv("MLFLOW_TRACKING_URI", f"file:{BASE_DIR / 'mlruns'}")
@@ -112,7 +112,7 @@ MLFLOW_EXPERIMENT_NAME = "Mudra_BTC_Models"
 SHAP_REGRESSOR_SUMMARY_PATH = str(BASE_DIR / "artifacts" / "shap_regressor_summary.png")
 SHAP_CLASSIFIER_SUMMARY_PATH = str(BASE_DIR / "artifacts" / "shap_classifier_summary.png")
 SHAP_IMPORTANCE_CSV_PATH = str(BASE_DIR / "artifacts" / "shap_feature_importance.csv")
-CHROMADB_DIR = str(BASE_DIR / "data" / "chromadb")
+CHROMADB_DIR = os.getenv("CHROMADB_DIR") or str(BASE_DIR / "data" / "chromadb")
 CHROMA_COLLECTION_NAME = "mudra_rag_minilm_v1"
 CHROMA_GEMINI_COLLECTION_NAME = "mudra_rag_gemini_v1"
 CHROMA_GEMINI_COOLDOWN_SEC = 900
