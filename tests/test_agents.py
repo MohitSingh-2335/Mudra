@@ -28,14 +28,20 @@ def test_technical_tools_execution():
     assert res["taker_buy_ratio"] == 0.62
     assert "Bullish Aggressive Buying" in res["order_flow_bias"]
 
+    from src.feature_engineering import OrderFlowDataUnavailableError
+
     cb_candles = pd.DataFrame({
         "timestamp": pd.date_range("2026-07-01", periods=45, freq="1h", tz="UTC"),
         "open": [64900.0] * 45, "high": [65200.0] * 45, "low": [64700.0] * 45,
         "close": [65000.0] * 45, "volume": [2500.0] * 45,
     })
-    res_cb = calculate_technical_signals(candles=cb_candles, close=65000.0, volume=2500.0)
-    assert res_cb["taker_buy_ratio"] == pytest.approx(0.50)
-    assert "Neutral" in res_cb["order_flow_bias"] or "Balanced" in res_cb["order_flow_bias"] or res_cb["close_price"] == 65000.0
+    with pytest.raises(OrderFlowDataUnavailableError):
+        calculate_technical_signals(candles=cb_candles, close=65000.0, volume=2500.0)
+    res_cb = calculate_technical_signals(candles=cb_candles, close=65000.0, volume=2500.0, allow_missing_order_flow=True)
+    assert res_cb["taker_buy_ratio"] is None
+    assert res_cb["order_flow_available"] is False
+    assert res_cb["order_flow_bias"] == "UNAVAILABLE"
+    assert res_cb["close_price"] == 65000.0
 
 
 def test_trading_graph_bullish_approval():
