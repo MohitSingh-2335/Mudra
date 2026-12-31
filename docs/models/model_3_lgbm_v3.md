@@ -4,8 +4,8 @@
 **Model Family:** LightGBM Gradient Boosted Decision Trees + Platt Sigmoid Calibration  
 **Governance Status:** `SHADOW CANDIDATE`  
 **Artifact Manifest:** `artifacts/models/lgbm_v3_manifest.json`  
-**Development Branch:** `model-3` (`models/model-3.ipynb`)  
-**Last Updated:** 2026-11-21  
+**Development Branch:** `model-3` (`models/model-3.ipynb`, copied to `main`)  
+**Last Updated:** 2026-12-31  
 
 ---
 
@@ -38,7 +38,7 @@
 ## 2. Data & Feature Schema
 
 - **Dataset Source:** Binance Spot `BTCUSDT` 1-hour confirmed candles.
-- **Dataset Range:** July 8, 2022 13:00 UTC to July 6, 2026 08:00 UTC (34,966 clean valid candles after 24-hour rolling warmup and 1-hour forward return shift).
+- **Dataset Range:** `34,991`-row source CSV (`2022-07-09 09:00 UTC` to `2026-07-06 08:00 UTC`; `34,966` clean valid candles after 24-hour rolling warmup, in-memory halt-row exclusion, and 1-hour forward return shift).
 - **Chronological Split Boundary:**
   - **Train Partition (80% of Train-Val):** 22,374 candles (2022-07-09 13:00 UTC to 2025-01-27 18:00 UTC).
   - **Purge Buffer:** 1 candle (2025-01-27 19:00 UTC) strictly excluded to prevent 1-hour return window leakage between train and validation.
@@ -86,7 +86,7 @@ All metrics evaluated against the locked out-of-sample holdout test partition (6
 | **ROC-AUC** | 0.5000 | **0.5394** | 0.5342 | **0.5381** | -0.0013 |
 | **Spearman Rank IC** | 0.0000 | +0.0149 | +0.0135 | **+0.0211** | **+0.0062 (Highest rank correlation)** |
 | **Spearman p-value** | 1.0000 | 0.2114 | 0.2582 | **0.0772** | **Not statistically significant at α=0.05** |
-| **Return MAE** | 0.003198 | 0.003221 | 0.003222 | **0.003220** | **-0.000001** |
+| **Return MAE** | 0.003218 *(M3 win: 0.003198)* | 0.003221 | 0.003222 | **0.003220** | **-0.000001** |
 | **Price RMSE** | **$398.77** | $399.47 | $401.12 | **$400.22** | Honest, no leakage |
 | **Scale Invariance** | 100% | 0% (Raw USD used) | 58% (15 raw features) | **100% (29 stationary)** | Complete invariance |
 
@@ -101,7 +101,7 @@ All metrics evaluated against the locked out-of-sample holdout test partition (6
 5. **Strict Promotion Gates Evaluation:**
    - Gate 1 (Accuracy > 53.26%): FAILED (`52.89%`)
    - Gate 2 (Log-Loss < 0.6914 & Brier < 0.2491): PARTIAL (Log-Loss `0.6913` passed; Brier `0.2491` tied)
-   - Gate 3 (Return MAE < 0.003198 & post-fee viability): FAILED (`0.003220`)
+   - Gate 3 (Return MAE < naive baseline & post-fee viability): FAILED (`0.003220` vs `0.003218` canonical / `0.003198` recorded in M3's 1h-shifted window manifest)
    - Gate 4 (CPU latency < 50ms & SHA-256 manifest): PASSED
    - Gate 5 (168h continuous live shadow execution): PENDING
 
@@ -119,5 +119,5 @@ All metrics evaluated against the locked out-of-sample holdout test partition (6
 ## 7. Deployment Decision & Handoff to Next Model
 
 - **Deployment Status:** `SHADOW CANDIDATE`
-- **Decision Rationale:** While Model 3 achieved the highest rank correlation (+0.0211, p=0.0772 — not statistically significant at α=0.05), lowest log-loss (0.6913), and 100% feature stationarity, it did not surpass Model 1 on holdout accuracy (52.89% vs 53.26%) or naive Return MAE (0.003220 vs 0.003198), failing Gate 1 and Gate 3.
+- **Decision Rationale:** While Model 3 achieved the highest rank correlation (+0.0211, p=0.0772 — not statistically significant at α=0.05), lowest log-loss (0.6913), and 100% feature stationarity, it did not surpass Model 1 on holdout accuracy (52.89% vs 53.26%) or naive Return MAE (`0.003220` vs `0.003218` canonical / `0.003198` M3 window manifest), failing Gate 1 and Gate 3.
 - **Production Recommendation:** Deployed as a shadow candidate model in `src/engine.py` and `app.py` for continuous 168-hour live out-of-sample consensus evaluation alongside Model 1.
