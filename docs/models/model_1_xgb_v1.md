@@ -4,7 +4,9 @@
 **Model Family:** Gradient Boosted Decision Trees (XGBoost)  
 **Governance Status:** `ACTIVE PRODUCTION`  
 **Artifact Manifest:** `artifacts/models/model_manifest.json`  
-**Last Updated:** 2026-11-20  
+**Last Updated:** 2026-12-31  
+
+> **Model ID Note:** Active Model 1 artifacts are SHA-256 verified `joblib` `.pkl` files for native TreeSHAP compatibility. `xgb_onnx_v1.0.0` is retained only as an immutable Postgres telemetry key (`onnxruntime` is used solely for local CPU MiniLM RAG embeddings).
 
 ---
 
@@ -22,11 +24,11 @@
 ## 2. Data & Feature Schema
 
 - **Dataset Source:** Binance Spot `BTCUSDT` 1-hour confirmed closed candles, merged with Alternative.me Fear & Greed sentiment and Blockchain.com on-chain metrics.
-- **Dataset Range:** July 8, 2022 13:00 UTC to July 6, 2026 08:00 UTC (34,990 clean 1-hour candles after dropping 1 exchange-halt candle on 2023-03-24 12:00 UTC with zero volume).
+- **Dataset Range:** July 9, 2022 09:00 UTC to July 6, 2026 08:00 UTC (`34,991` CSV rows; the single zero-volume exchange-halt candle on `2023-03-24 12:00:00` remains in the CSV and is excluded in memory).
 - **Chronological Split Boundary:**
-  - **Train Set (80% Chronological):** 27,991 hours (2022-07-08 13:00 UTC to 2025-09-17 17:00 UTC).
-  - **Purge Buffer:** 1 hour (2025-09-17 18:00 UTC) strictly excluded to prevent $T+1\text{h}$ target leakage across the partition boundary.
-  - **Out-of-Sample Holdout Test Set (20%):** 6,998 hours (2025-09-17 19:00 UTC to 2026-07-06 08:00 UTC).
+  - **Train Set (80% Chronological):** `27,991` eligible rows (`2022-07-09 09:00 UTC` to `2025-09-17 17:00 UTC`, after in-memory exclusion of the `2023-03-24 12:00:00` halt row).
+  - **Purge Buffer:** `1` hour (`2025-09-17 18:00 UTC`) strictly excluded to prevent $T+1\text{h}$ target leakage across the partition boundary.
+  - **Holdout Evaluation Set (20% Reused):** `6,998` rows (`2025-09-17 19:00 UTC` to `2026-07-06 08:00 UTC`).
 - **Feature Schema Version:** `v1_39features`
   - **Classifier Feature Count:** 39 features.
   - **Regressor Feature Count:** 26 features.
@@ -50,7 +52,7 @@
 - **Trained Hyperparameters:**
   - *Classifier:* `objective='binary:logistic'`, `max_depth=5`, `learning_rate=0.0141`, `n_estimators=200`, `subsample=0.9207`, `colsample_bytree=0.7590`, `min_child_weight=8`, `reg_alpha=7.5706`, `reg_lambda=7.335e-06`, `tree_method='hist'`.
   - *Regressor:* `objective='reg:squarederror'`, `max_depth=3`, `learning_rate=0.1963`, `n_estimators=400`, `subsample=0.6452`, `colsample_bytree=0.8049`, `min_child_weight=6`, `reg_alpha=1.1010`, `reg_lambda=1.1514`, `tree_method='hist'`.
-- **Inference Runtime:** CPU-pinned (`device='cpu'`) via `joblib` deserialization with cryptographic hash verification in `src/model_loader.py`. Measured runtime latency is under 1.5 milliseconds per row.
+- **Inference Runtime:** CPU-pinned (`device='cpu'`) via `joblib` deserialization with cryptographic hash verification in `src/model_loader.py` (using `.pkl` rather than ONNX for native TreeSHAP compatibility; original M1 TreeSHAP plots restored from `5090c2e` in `docs/images/shap_*.png` and `artifacts/shap_feature_importance.csv`). Measured runtime latency is under 1.5 milliseconds per row.
 
 ---
 
@@ -65,7 +67,7 @@ All metrics evaluated against the locked 6,998-hour out-of-sample holdout test p
 | **Brier Score** | **0.2491** | 0.2500 (Uniform Coin Flip) | Lower than 0.25, indicating positive probability calibration. |
 | **ROC-AUC** | **0.5394** | 0.5000 (Random) | Positive discriminative capacity between positive and negative moves. |
 | **Spearman Rank IC** | **+0.0149** | 0.0000 | Weak positive rank correlation between predicted return and realized return. |
-| **Return MAE** | **0.003221** | 0.003198 (Zero Return Baseline) | Slight underperformance against zero-return baseline due to regression variance. |
+| **Return MAE** | **0.003221** | 0.003218 *(canonical n=6,998; M3 window: 0.003198)* | Slight underperformance against zero-return baseline due to regression variance. |
 | **USD Price RMSE (Holdout)** | **$399.47** | **$398.77** (Naive Persistence) | Did not beat persistence in USD RMSE; decision trees cannot extrapolate new price scales. |
 | **USD Price RMSE (Cross-Val)**| **$396.22** | $398.63 (Historical CV Baseline) | Average walk-forward RMSE across Optuna 50-trial cross-validation splits. |
 | **Directional Accuracy (Cross-Val)**| **53.17%** | 49.58% | Walk-forward cross-validation average across training windows. |
@@ -84,7 +86,7 @@ All metrics evaluated against the locked 6,998-hour out-of-sample holdout test p
 
 1. **Price-Scale Feature Drift:** The classifier schema includes raw price levels (`close_lag_1`, `Rolling_Mean_Close`, `bb_high`, `bb_low`, `ema_10`, `ema_30`). When Bitcoin moved between $25,000 and $95,000+, tree thresholds trained on old dollar levels went out of distribution.
 2. **Regression Extrapolation Failure:** The regressor failed to beat naive persistence in USD RMSE ($399.47 vs. $398.77) because decision trees predict constants on bounded partitions and cannot extrapolate unbounded macro trends.
-3. **Fee Drag Sensitivity:** While 53.26% directional accuracy is statistically real, backtesting confirmed that trading every single hour results in severe capital loss (-92.47%) due to 0.14% round-trip exchange fees.
+3. **Fee Drag Sensitivity:** While 53.26% directional accuracy is statistically real, historical `0.20%` round-trip fee backtests confirmed severe capital loss from unfiltered `0.50` hourly trading: **`-94.01%` over `1,359` trades** for XGBoost in [`data/results/model_comparison_backtest.csv`](../../data/results/model_comparison_backtest.csv) and **`-92.47%` over `1,196` trades** in Phase 3A ([`docs/reports/fear_greed_feature_evaluation.md`](../reports/fear_greed_feature_evaluation.md)). Live config uses `~0.14%` (`0.13995%`) round-trip friction in `config.py`.
 
 ---
 
