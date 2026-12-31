@@ -1,7 +1,19 @@
 # Changelog
 
-Start-to-end versioned milestone and incident history for Mudra (`2025-07` -> `2026-12-02`).  
+Start-to-end versioned milestone and incident history for Mudra (`2025-07` -> `2026-12-31`).  
 Small chores, formatting edits, and minor single-file cleanups live only in Git commit history.
+
+---
+
+## [Unreleased] - 2026-12-31
+
+### Hardened
+- **Temporal, Order-Flow & Access Controls:** Consolidated purged temporal split/CV guards, missing order-flow handling (skips inference instead of fabricating `0.50` fallback ratios, preserving protective exits), fail-closed FastAPI Bearer `MUDRA_API_TOKEN` auth with explicit `MUDRA_CORS_ALLOWED_ORIGINS`, read-only public Streamlit UI, and per-call RAG embedding permissions onto `main`.
+- **Hermetic Offline Pytest (`tests/conftest.py`):** Added pre-import isolation for secret files, temp SQLite/Chroma/MLflow directories, outbound sockets/HTTP, and MCP `stdio` subprocesses using the tracked `tests/fixtures/BTCUSDT-1H.csv` fixture (`136 passed`).
+
+### Changed
+- **Scheduler, Links & Dependencies:** Removed the redundant `schedule:` (`:15 UTC`) cron from `.github/workflows/hourly_worker.yml` (external `cron-job.org` `:01 UTC` -> `workflow_dispatch` only for Neon `0.25 CU`); allow-listed the `5` report-linked CSVs under `data/results/` in `.gitignore`; split offline training/data-fetch/test packages into `requirements-dev.txt` (removing unused `scipy`) and pointed `ci.yml` at it while keeping `Dockerfile` and the hourly worker on lean `requirements.txt`.
+- **Artifacts & Documentation Sync:** Restored original Model 1 TreeSHAP plots and CSV from `5090c2e`, copied `models/model-3.ipynb` from `model-3`, updated README badges (`CI/CD` pinned to `main`, `Hourly Worker` removed, `pytest` `136 passed`), documented `xgb_onnx_v1.0.0` as an immutable Postgres telemetry key for SHA-256 verified `.pkl` artifacts, and corrected dataset counts (`34,991` rows), canonical naive MAE (`0.003218` vs M3 window `0.003198`), last-500h zero-shot window, and backtest CSV attributions.
 
 ---
 
