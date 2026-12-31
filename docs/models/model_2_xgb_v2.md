@@ -5,7 +5,7 @@
 **Governance Status:** `SHADOW CANDIDATE`  
 **Artifact Manifest:** `artifacts/models/xgb_v2_manifest.json`  
 **Development Branch:** `aiml-workspace` (`aiml_workspace/model_v2/main.ipynb`)  
-**Last Updated:** 2026-11-20  
+**Last Updated:** 2026-12-31  
 
 ---
 
@@ -27,11 +27,11 @@
 ## 2. Data & Feature Schema
 
 - **Dataset Source:** Binance Spot `BTCUSDT` 1-hour candles.
-- **Dataset Range:** July 8, 2022 13:00 UTC to July 6, 2026 08:00 UTC (34,990 clean 1-hour candles after dropping the exchange-halt row).
+- **Dataset Range:** July 9, 2022 09:00 UTC to July 6, 2026 08:00 UTC (`34,991` CSV rows; `2023-03-24 12:00:00` zero-volume halt row excluded in memory).
 - **Chronological Split Boundary:**
-  - **Train Set (80% Chronological):** 27,991 hours (2022-07-08 13:00 UTC to 2025-09-17 17:00 UTC).
-  - **Purge Buffer:** 1 hour (2025-09-17 18:00 UTC) excluded to prevent look-ahead bias.
-  - **Out-of-Sample Holdout Test Set (20%):** 6,998 hours (2025-09-17 19:00 UTC to 2026-07-06 08:00 UTC).
+  - **Train Set (80% Chronological):** `27,991` eligible rows (`2022-07-09 09:00 UTC` to `2025-09-17 17:00 UTC`).
+  - **Purge Buffer:** `1` hour (`2025-09-17 18:00 UTC`) excluded to prevent look-ahead bias.
+  - **Holdout Evaluation Set (20% Reused):** `6,998` rows (`2025-09-17 19:00 UTC` to `2026-07-06 08:00 UTC`).
 - **Feature Schema Version:** `v2_36stationary` (36 features across both regressor and classifier).
 - **Complete Feature List (36 Features):**
   - *Normalized Percentage Features (Stationary):* `candle_body_pct`, `hl_range_pct`, `sma_10_dist_pct`, `ema_10_dist_pct`, `ema_30_dist_pct`, `bb_width_pct`, `bb_pct_b`, `return_1h_lag`, `return_mean_6h`, `return_std_6h`.
@@ -68,7 +68,7 @@ All metrics evaluated against the locked 6,998-hour out-of-sample holdout test p
 | **Brier Score** | **0.2497** | **0.2491** | 0.2500 | Very close to uniform uncertainty (0.2500). |
 | **ROC-AUC** | **0.5342** | **0.5394** | 0.5000 | Modest ranking ability, lower than Model 1. |
 | **Spearman Rank IC** | **+0.0135** | **+0.0149** | 0.0000 | Positive correlation between predicted and actual returns, but weaker than Model 1. |
-| **Return MAE** | **0.003222** | **0.003221** | **0.003198** | Similar return error to Model 1. Matches manifest `0.003222`. |
+| **Return MAE** | **0.003222** | **0.003221** | **0.003218** *(M3 win: 0.003198)* | Similar return error to Model 1. Matches manifest `0.003222`. |
 | **USD Price RMSE** | **$401.12** | **$399.47** | **$398.77** | Higher USD error than Model 1 due to conservative Pseudo-Huber shrinkage. |
 
 ---
