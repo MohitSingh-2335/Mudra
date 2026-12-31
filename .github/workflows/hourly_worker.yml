@@ -1,9 +1,8 @@
 name: Mudra 24/7 Hourly Quant Worker
 
 on:
-  schedule:
-    - cron: '15 * * * *'  # Runs at :15 every hour (after Binance closes the 1h candle at :00)
-  workflow_dispatch:     # On-demand manual execution & external webhook trigger
+  # Hourly runs are triggered externally via cron-job.org at :01 UTC to avoid redundant Neon wake-ups
+  workflow_dispatch:
 
 concurrency:
   group: hourly-quant-worker
