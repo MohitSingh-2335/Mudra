@@ -19,7 +19,7 @@ Mudra pairs that negative research result with a FastAPI, Neon PostgreSQL, and 4
 
 | Model / Baseline | Role | Features & Calibration | RMSE (USD) | Return MAE | Dir. Acc | Log-Loss | Details |
 | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Naive Persistence** | Baseline | $\hat{P}_{t+1} = P_t$ | **`$398.77`** | **`0.003218`** *(M3 win: `0.003198`)* | `50.39%` | `0.6931` | [Ledger](docs/reports/model_evolution_ledger.md) |
+| **Naive Persistence** | Baseline | $\hat{P}_{t+1} = P_t$ | **`$398.77`** | **`0.003218`** *(M3 window: `0.003198`)* | `50.39%` | `0.6931` | [Ledger](docs/reports/model_evolution_ledger.md) |
 | **Model 1 (`xgb_onnx_v1.0.0`)** | Active | `39` Clf / `26` Reg (`.pkl` XGBoost) | `$399.47` | `0.003221` | **`53.26%`** | `0.6914` | [M1 Card](docs/models/model_1_xgb_v1.md) |
 | **Model 2 (`xgb_v2.0.0`)** | Shadow | `36` features (raw prices pruned) | `$401.12` | `0.003222` | `52.07%` | `0.6926` | [M2 Card](docs/models/model_2_xgb_v2.md) |
 | **Model 3 (`lgbm_v3.0.0`)** | Shadow | `29` stationary + Platt sigmoid | `$400.22` | `0.003220` | `52.89%` | **`0.6913`** | [M3 Card](docs/models/model_3_lgbm_v3.md) |
