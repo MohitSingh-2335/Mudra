@@ -98,6 +98,8 @@ REGRESSOR_MODEL_PATH = str(BASE_DIR / "artifacts" / "models" / "best_regressor_m
 CLASSIFIER_MODEL_PATH = str(BASE_DIR / "artifacts" / "models" / "best_classifier_model.pkl")
 MODEL_MANIFEST_PATH = str(BASE_DIR / "artifacts" / "models" / "model_manifest.json")
 APP_VERSION: str = "1.2.1"
+# Legacy ID kept as an immutable Postgres telemetry key; active M1 artifacts are SHA-256 verified joblib .pkl files
+# for native TreeSHAP compatibility (onnxruntime is used only for local CPU MiniLM RAG embeddings).
 ACTIVE_MODEL_VERSION: str = "xgb_onnx_v1.0.0"
 FEATURE_SCHEMA_VERSION: str = "v1_39features"
 REGRESSOR_MODEL_SHA256: str = "b44fba18cf2c7b51e3297e83a946d869392803a267e951a5e85ea052c63eb854"
