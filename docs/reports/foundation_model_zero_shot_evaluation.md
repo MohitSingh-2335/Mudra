@@ -8,7 +8,7 @@
 Do pretrained time-series foundation models beat naive persistence or classical ML (`52.49%` LogReg) out of the box without fine-tuning?
 
 - **Candidates Tested:** Amazon `Chronos-2`, Google `TimesFM 2.5 (200M)`, and Salesforce `Moirai 2.0 (small)`.
-- **Eval Subset:** First `500` points from the chronological holdout partition, each conditioned on a rolling `512`-hour raw price context (`CONTEXT_LEN=512`).
+- **Eval Subset:** Last `500` hours from the chronological holdout partition (`2026-06-15 14:00:00` to `2026-07-06 09:00:00 UTC`), each conditioned on a rolling `512`-hour raw price context (`CONTEXT_LEN=512`).
 
 ---
 
@@ -25,4 +25,4 @@ Do pretrained time-series foundation models beat naive persistence or classical 
 ## 3. Decision & Known Limits
 - **Why they struggled:** All three models are trained mainly on smoother physical/operational time series (traffic, energy, weather) and received raw prices only without order-flow features (`taker_buy_ratio`).
 - **Decision:** Closed Phase 2 without expensive GPU fine-tuning and removed heavy PyTorch/TSFM dependencies from `requirements.txt` (eval CSVs preserved under `data/results/`).
-- **Known limitation:** Tested zero-shot on raw price history (`N=500` subset); covariate-conditioned fine-tuning was left out of scope.
+- **Known limitation:** Tested zero-shot on raw price history (last `500` hours: `2026-06-15 14:00:00` to `2026-07-06 09:00:00 UTC`); covariate-conditioned fine-tuning was left out of scope.
