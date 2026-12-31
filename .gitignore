@@ -15,6 +15,11 @@ stock_pred
 data/*.parquet
 data/raw/*
 data/results/*
+!data/results/model_comparison_backtest.csv
+!data/results/walk_forward_validation.csv
+!data/results/zero_shot_chronos_results.csv
+!data/results/zero_shot_timesfm_results.csv
+!data/results/zero_shot_moirai_results.csv
 data/processed/*
 !data/processed/featured_btc_data.csv
 
