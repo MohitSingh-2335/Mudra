@@ -1,6 +1,7 @@
 from pathlib import Path
 import math
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+import src  # noqa: F401 - preload onnxruntime before numpy/pandas on Windows
 import numpy as np
 import pandas as pd
 import ta
