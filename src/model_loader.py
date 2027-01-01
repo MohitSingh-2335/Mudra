@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -30,6 +31,7 @@ __all__ = [
 ]
 
 SHA256_PATTERN = re.compile(r"^[0-9a-fA-F]{64}$")
+logger = logging.getLogger("mudra.model_loader")
 
 
 def validate_sha256_digest(digest: str) -> None:
@@ -172,6 +174,7 @@ def get_registered_models() -> Dict[str, Dict[str, Any]]:
                 "metrics": data.get("metrics", {}),
                 "manifest_data": data,
             }
-        except Exception:
+        except Exception as exc:
+            logger.warning("Skipped model manifest %s: %s", m_file.name, type(exc).__name__)
             continue
     return registered
