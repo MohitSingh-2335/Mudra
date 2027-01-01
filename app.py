@@ -1321,23 +1321,18 @@ def _render_ground_truth_tab(db_state: Dict[str, Any], is_pg: bool) -> None:
 
     show_cols = [
         "Candle Time (UTC)", "Model", "Start ($)", "Target ($)",
-        "Actual T+1h ($)", "Error ($)", "Pred Dir", "Actual Dir", "Result", "Diagnosis",
+        "Actual T+1h ($)", "Error ($)", "Pred Dir", "Actual Dir", "Result",
     ]
-    st.dataframe(
-        table_df[show_cols].head(50),
-        use_container_width=True,
-        hide_index=True,
-        column_config={
-            "Diagnosis": st.column_config.TextColumn("Diagnosis (truncated)", width="large"),
-        },
-    )
+    st.dataframe(table_df[show_cols].head(50), use_container_width=True, hide_index=True)
 
-    with st.expander("Full Unclipped Diagnoses (Latest 5 Rows)", expanded=False):
-        for _, r in table_df.head(5).iterrows():
+    st.markdown("**Full AI Diagnoses (Latest 50 Rows — Unclipped)**")
+    with st.container(height=480, border=True):
+        for _, r in table_df.head(50).iterrows():
             st.markdown(
-                f"**{r['Candle Time (UTC)']} UTC · {r['Model']} · {r['Result']}**  \n"
+                f"**{r['Candle Time (UTC)']} UTC · {r['Model']} · {r['Pred Dir']} -> {r['Actual Dir']} · {r['Result']}**  \n"
                 f"{_escape_md_dollars(r['Diagnosis'])}"
             )
+            st.divider()
 
 
 def _render_portfolio_tab(db_state: Dict[str, Any], current_price: Optional[float]) -> None:
@@ -1489,9 +1484,9 @@ def _render_ai_ops_tab(db_state: Dict[str, Any], forecast_result: Optional[Dict[
                 if "RuntimeError:" in rag_note or "Tokenizer" in rag_note:
                     st.caption("RAG context was unavailable during that worker run (raw error hidden below).")
                     with st.expander("Raw stored RAG status", expanded=False):
-                        st.code(rag_note[:400], language="text")
+                        st.code(rag_note, language="text")
                 else:
-                    st.caption(_escape_md_dollars(f"RAG Context: {rag_note[:240]}"))
+                    st.caption(_escape_md_dollars(f"RAG Context: {rag_note}"))
         cb_rows = db_state.get("council_breakdown", [])
         if cb_rows:
             cb_df = pd.DataFrame([
