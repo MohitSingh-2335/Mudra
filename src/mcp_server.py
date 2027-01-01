@@ -3,7 +3,7 @@ import logging
 import sys
 from pathlib import Path
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 import requests
 
 # Ensure all logs go exclusively to stderr so stdout carries clean JSON-RPC
@@ -13,21 +13,8 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-try:
-    from mcp.server.fastmcp import FastMCP
-    mcp = FastMCP("Mudra-Quant-Intelligence-MCP")
-except ImportError:
-    class _FallbackMCP:
-        def __init__(self, name: str):
-            self.name = name
-
-        def tool(self):
-            return lambda fn: fn
-
-        def run(self):
-            pass
-
-    mcp = _FallbackMCP("Mudra-Quant-Intelligence-MCP")
+from mcp.server.fastmcp import FastMCP
+mcp = FastMCP("Mudra-Quant-Intelligence-MCP")
 
 from config import EXCHANGE_CONNECT_TIMEOUT, EXCHANGE_READ_TIMEOUT
 
@@ -37,12 +24,16 @@ CRYPTOCOMPARE_NEWS_URL = "https://min-api.cryptocompare.com/data/v2/news/?lang=E
 BROWSER_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
 
-def _format_derivatives_pulse(source: str, symbol: str, mark: float, idx: float, funding_raw: float) -> Dict[str, Any]:
-    funding = funding_raw * 100.0
-    sentiment = (
-        "Crowded Longs (Positive Funding)" if funding > 0.015
-        else ("Crowded Shorts (Negative Funding)" if funding < -0.005 else "Neutral Funding")
-    )
+def _format_derivatives_pulse(source: str, symbol: str, mark: float, idx: float, funding_raw: Optional[float]) -> Dict[str, Any]:
+    if funding_raw is None:
+        funding = None
+        sentiment = "Unavailable"
+    else:
+        funding = funding_raw * 100.0
+        sentiment = (
+            "Crowded Longs (Positive Funding)" if funding > 0.015
+            else ("Crowded Shorts (Negative Funding)" if funding < -0.005 else "Neutral Funding")
+        )
     return {
         "status": "LIVE",
         "source": source,
@@ -50,7 +41,7 @@ def _format_derivatives_pulse(source: str, symbol: str, mark: float, idx: float,
         "mark_price_usd": round(mark, 2),
         "spot_index_price_usd": round(idx, 2),
         "futures_basis_usd": round(mark - idx, 2),
-        "funding_rate_8h_pct": round(funding, 6),
+        "funding_rate_8h_pct": round(funding, 6) if funding is not None else None,
         "derivatives_regime": sentiment,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -78,9 +69,12 @@ def get_live_btc_derivatives_pulse() -> Dict[str, Any]:
         if resp.status_code == 200:
             xbt = next((t for t in resp.json().get("tickers", []) if t.get("symbol") == "PF_XBTUSD"), None)
             if xbt:
-                mark, idx, funding_raw = float(xbt.get("markPrice", 0.0)), float(xbt.get("indexPrice", 0.0)), float(xbt.get("fundingRate", 0.0))
+                mark, idx = float(xbt.get("markPrice", 0.0)), float(xbt.get("indexPrice", 0.0))
+                # Kraken fundingRate is hourly USD per contract; relativeFundingRate is the hourly fractional rate.
+                rel_raw = xbt.get("relativeFundingRate")
+                funding_8h_frac = (float(rel_raw) * 8.0) if rel_raw is not None else None
                 if mark > 0 and idx > 0:
-                    return _format_derivatives_pulse("kraken_futures", "PF_XBTUSD", mark, idx, funding_raw)
+                    return _format_derivatives_pulse("kraken_futures", "PF_XBTUSD", mark, idx, funding_8h_frac)
             else:
                 errors.append("kraken_futures: PF_XBTUSD ticker not found")
         else:
@@ -136,49 +130,52 @@ def get_recent_btc_news_headlines(hours_back: int = 2, max_items: int = 5) -> Di
     headlines: List[Dict[str, Any]] = []
     errors: List[str] = []
 
-    try:
-        resp = requests.get(CRYPTOCOMPARE_NEWS_URL, timeout=(3.0, 5.0), headers={"User-Agent": BROWSER_USER_AGENT})
-        if resp.status_code == 200:
-            for item in resp.json().get("Data", []):
-                title = str(item.get("title", "")).strip()
-                pub_on = float(item.get("published_on", 0))
-                if title and pub_on >= cutoff_ts:
-                    headlines.append({
-                        "title": title,
-                        "published_utc": datetime.fromtimestamp(pub_on, tz=timezone.utc).isoformat(),
-                        "source": str(item.get("source", "CryptoCompare")).strip(),
-                    })
-        else:
-            errors.append(f"CryptoCompare: HTTP {resp.status_code}")
-    except Exception as exc:
-        errors.append(f"CryptoCompare: {exc}")
+    # Try public RSS feeds first (CryptoCompare now returns HTTP 401 without a key).
+    feeds = [
+        ("Cointelegraph", "https://cointelegraph.com/rss/tag/bitcoin"),
+        ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
+    ]
+    for source_name, url in feeds:
+        try:
+            resp = requests.get(url, timeout=(3.0, 5.0), headers={"User-Agent": BROWSER_USER_AGENT})
+            if resp.status_code == 200:
+                root = ET.fromstring(resp.content)
+                for item in root.findall(".//item"):
+                    title_elem, pub_elem = item.find("title"), item.find("pubDate")
+                    title = title_elem.text.strip() if title_elem is not None and title_elem.text else ""
+                    if not title or pub_elem is None or not pub_elem.text:
+                        continue
+                    try:
+                        pub_dt = parsedate_to_datetime(pub_elem.text.strip())
+                        pub_dt = pub_dt.replace(tzinfo=timezone.utc) if not pub_dt.tzinfo else pub_dt.astimezone(timezone.utc)
+                    except Exception:
+                        pub_dt = None
+                    if pub_dt and pub_dt >= cutoff:
+                        headlines.append({"title": title, "published_utc": pub_dt.isoformat(), "source": source_name})
+                if headlines:
+                    break
+            else:
+                errors.append(f"{source_name}: HTTP {resp.status_code}")
+        except Exception as exc:
+            errors.append(f"{source_name}: {exc}")
 
     if not headlines:
-        feeds = [
-            ("CoinDesk", "https://www.coindesk.com/arc/outboundfeeds/rss/"),
-            ("Cointelegraph", "https://cointelegraph.com/rss/tag/bitcoin"),
-        ]
-        for source_name, url in feeds:
-            try:
-                resp = requests.get(url, timeout=(3.0, 5.0), headers={"User-Agent": BROWSER_USER_AGENT})
-                if resp.status_code == 200:
-                    root = ET.fromstring(resp.content)
-                    for item in root.findall(".//item"):
-                        title_elem, pub_elem = item.find("title"), item.find("pubDate")
-                        title = title_elem.text.strip() if title_elem is not None and title_elem.text else ""
-                        if not title or pub_elem is None or not pub_elem.text:
-                            continue
-                        try:
-                            pub_dt = parsedate_to_datetime(pub_elem.text.strip())
-                            pub_dt = pub_dt.replace(tzinfo=timezone.utc) if not pub_dt.tzinfo else pub_dt.astimezone(timezone.utc)
-                        except Exception:
-                            pub_dt = None
-                        if pub_dt and pub_dt >= cutoff:
-                            headlines.append({"title": title, "published_utc": pub_dt.isoformat(), "source": source_name})
-                else:
-                    errors.append(f"{source_name}: HTTP {resp.status_code}")
-            except Exception as exc:
-                errors.append(f"{source_name}: {exc}")
+        try:
+            resp = requests.get(CRYPTOCOMPARE_NEWS_URL, timeout=(3.0, 5.0), headers={"User-Agent": BROWSER_USER_AGENT})
+            if resp.status_code == 200:
+                for item in resp.json().get("Data", []):
+                    title = str(item.get("title", "")).strip()
+                    pub_on = float(item.get("published_on", 0))
+                    if title and pub_on >= cutoff_ts:
+                        headlines.append({
+                            "title": title,
+                            "published_utc": datetime.fromtimestamp(pub_on, tz=timezone.utc).isoformat(),
+                            "source": str(item.get("source", "CryptoCompare")).strip(),
+                        })
+            else:
+                errors.append(f"CryptoCompare: HTTP {resp.status_code}")
+        except Exception as exc:
+            errors.append(f"CryptoCompare: {exc}")
 
     headlines.sort(key=lambda x: str(x.get("published_utc", "")), reverse=True)
     headlines = headlines[:max_items]
