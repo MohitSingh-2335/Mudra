@@ -24,6 +24,7 @@ COPY app.py .
 COPY src/ ./src/
 COPY artifacts/ ./artifacts/
 COPY data/processed/ ./data/processed/
+COPY data/results/ ./data/results/
 COPY docs/images/ ./docs/images/
 
 # Run as non-root user
