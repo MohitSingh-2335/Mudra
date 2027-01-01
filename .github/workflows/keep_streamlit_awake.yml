@@ -15,11 +15,16 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Ping Mudra Streamlit Dashboard
+        id: ping
+        continue-on-error: true
         run: |
           echo "Pinging Mudra Streamlit Dashboard..."
-          curl -fsSL --max-time 30 -o /dev/null -w "HTTP status: %{http_code}\n" https://mudra-trading.streamlit.app
+          code=$(curl -s -L --max-time 30 -o /dev/null -w "%{http_code}" https://mudra-trading.streamlit.app)
+          echo "HTTP status: $code"
+          test "$code" -ge 200 -a "$code" -lt 400
 
       - name: Wake Mudra Streamlit Dashboard (Browser Fallback)
+        if: steps.ping.outcome == 'failure'
         uses: gpenessot/streamlit-keep-alive@1640101c229364726a5f3adf78ad095c53ef2283
         with:
           app-urls: https://mudra-trading.streamlit.app
