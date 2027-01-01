@@ -354,4 +354,112 @@ def test_low_egress_postmortem_and_telemetry_aggregation(in_memory_db, monkeypat
     assert len(brk) == 2
 
 
+def test_dashboard_sql_aggregations_and_candle_timestamp(in_memory_db, monkeypatch):
+    from contextlib import contextmanager
+    import pandas as pd
+    import src.database as src_db
+    from src.database import (
+        CouncilAudit,
+        get_council_audit_breakdown,
+        get_error_tag_breakdown,
+        get_model_live_stats,
+        get_reconciliation_history,
+        get_registry_summary,
+    )
+
+    session = in_memory_db[0]
+
+    @contextmanager
+    def mock_get_db():
+        yield session
+
+    monkeypatch.setattr(src_db, "get_db", mock_get_db)
+
+    t0 = datetime(2026, 4, 1, 10, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 4, 1, 11, 0, tzinfo=timezone.utc)
+    t_recon = datetime(2026, 4, 1, 12, 5, tzinfo=timezone.utc)
+    tick0 = MarketTick(timestamp=t0, open=60000.0, high=60200.0, low=59900.0, close=60000.0, volume=10.0, model_version=ACTIVE_MODEL_VERSION)
+    tick1 = MarketTick(timestamp=t1, open=60000.0, high=60300.0, low=59950.0, close=60200.0, volume=11.0, model_version=ACTIVE_MODEL_VERSION)
+    session.add_all([tick0, tick1])
+    session.add(ModelRegistry(
+        model_version="lgbm_v3.0.0",
+        regressor_artifact_path="artifacts/models/lgbm_v3_regressor.pkl",
+        regressor_sha256="c" * 64,
+        classifier_artifact_path="artifacts/models/lgbm_v3_classifier.pkl",
+        classifier_sha256="d" * 64,
+        feature_schema_version="v3_29stationary",
+        target_definition="next_1h_btc_return_and_direction",
+        current_status="CANDIDATE",
+    ))
+    session.flush()
+    session.add(ModelPrediction(
+        tick_id=tick0.id,
+        model_version="lgbm_v3.0.0",
+        run_mode="SHADOW",
+        is_primary=False,
+        feature_schema_version="v3_29stationary",
+        predicted_return_pct=0.2,
+        predicted_price_1h=60120.0,
+        direction_predicted="UP",
+        direction_prob_up=0.55,
+        clears_hurdle=True,
+        outcome_tick_id=tick1.id,
+        actual_price_at_t_plus_1=60200.0,
+        actual_return_pct=0.3333,
+        direction_realized="UP",
+        direction_correct=True,
+        residual_error=0.1333,
+        absolute_error_usd=80.0,
+        percentage_error=0.1329,
+        error_attribution_tag="ACCURATE",
+        reconciled_at=t_recon,
+    ))
+    session.add(CouncilAudit(
+        tick_id=tick0.id,
+        strategist_action="HOLD",
+        strategist_conviction=4,
+        risk_verdict="APPROVED",
+        final_decision="HOLD",
+    ))
+    session.commit()
+
+    hist = get_reconciliation_history(limit=10)
+    assert not hist.empty
+    assert pd.to_datetime(hist["candle_timestamp"].iloc[0], utc=True) == t0
+    assert pd.to_datetime(hist["timestamp"].iloc[0], utc=True) == t0
+
+    live_stats = get_model_live_stats()
+    assert len(live_stats) == 1
+    assert live_stats[0]["model_version"] == "lgbm_v3.0.0"
+    assert live_stats[0]["hit_rate_pct"] == 100.0
+    assert live_stats[0]["mean_bias_usd"] == pytest.approx(-80.0)
+
+    tags = get_error_tag_breakdown("lgbm_v3.0.0")
+    assert tags == [{"tag": "ACCURATE", "count": 1}]
+
+    council = get_council_audit_breakdown()
+    assert council == [{"final_decision": "HOLD", "risk_verdict": "APPROVED", "count": 1}]
+
+    reg = get_registry_summary()
+    assert len(reg) == 1 and reg[0]["model_version"] == "lgbm_v3.0.0" and reg[0]["clf_sha12"] == "d" * 12
+
+
+def test_verify_db_schema_detects_missing_column(tmp_path):
+    from sqlalchemy import text
+    from src.database import SchemaDriftError, verify_db_schema
+
+    eng = create_engine(f"sqlite:///{(tmp_path / 'drift.db').as_posix()}")
+    init_db(eng)
+    assert verify_db_schema(eng)["status"] == "verified"
+
+    with eng.begin() as conn:
+        conn.execute(text("DROP TABLE api_telemetry"))
+        conn.execute(text("CREATE TABLE api_telemetry (id INTEGER PRIMARY KEY)"))
+    with pytest.raises(SchemaDriftError, match="missing required column"):
+        verify_db_schema(eng)
+    eng.dispose()
+
+
+
+
 
