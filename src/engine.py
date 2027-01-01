@@ -725,7 +725,7 @@ def _persist_tick_and_predictions(
                     if not exists_cand:
                         session.add(ModelPrediction(
                             tick_id=current_tick.id, model_version=cand_version, run_mode="SHADOW", is_primary=False,
-                            feature_schema_version=m_data.get("feature_schema_version", "v2_36stationary"),
+                            feature_schema_version=m_data.get("feature_schema_version", "unknown"),
                             predicted_return_pct=c_ret_pct, predicted_price_1h=c_price,
                             direction_predicted="UP" if c_prob_up >= 0.50 else "DOWN",
                             direction_prob_up=c_prob_up, clears_hurdle=bool(abs(c_ret_pct) >= MIN_HURDLE_PCT),
@@ -1010,14 +1010,30 @@ def _run_tick_postmortem(
         for outcome_dict in model_outcomes:
             mv = outcome_dict.get("model_version", "")
             spec = registered_models.get(mv, {})
-            c_model, c_feats = spec.get("classifier") or spec.get("regressor"), spec.get("features", [])
+            m_data = spec.get("manifest_data") or {}
+            clf_obj = spec.get("classifier")
+            c_model = clf_obj or spec.get("regressor")
+            if clf_obj is not None:
+                c_feats = spec.get("classifier_features") or m_data.get("classifier_features") or spec.get("features", [])
+            else:
+                c_feats = spec.get("regressor_features") or m_data.get("regressor_features") or spec.get("features", [])
             if c_model is not None and c_feats:
                 row_feats = dict(prior_feats)
                 if mv.startswith("lgbm_v3") and "sma_10_true_dist_pct" in row_feats:
                     row_feats["sma_10_dist_pct"] = row_feats["sma_10_true_dist_pct"]
-                X_row = pd.DataFrame([{k: row_feats.get(k, 0.0) for k in c_feats}])
+                missing_or_bad = [
+                    k for k in c_feats
+                    if k not in row_feats or row_feats[k] is None or isinstance(row_feats[k], bool)
+                    or not math.isfinite(float(row_feats[k]))
+                ]
+                if missing_or_bad:
+                    logger.warning("Skipping TreeSHAP post-mortem for %s on tick %s: missing/invalid %s", mv, prior.id, missing_or_bad[:5])
+                    outcome_dict["top_shap_drivers"] = []
+                    continue
+                X_row = pd.DataFrame([{k: float(row_feats[k]) for k in c_feats}])
             else:
-                X_row = pd.DataFrame([prior_feats])
+                outcome_dict["top_shap_drivers"] = []
+                continue
             outcome_dict["top_shap_drivers"] = get_top_shap_drivers(c_model, X_row, top_k=3)
 
         mcp_ctx = fetch_mcp_context(limit=3)
@@ -1055,12 +1071,13 @@ def _run_tick_postmortem(
                     existing_pm.news_headlines = news_list
 
             per_model = postmortem.get("per_model", {})
+            pm_ok = postmortem.get("gemini_status") == "OK"
             for p_row in preds_for_tick:
                 pm_diag = per_model.get(p_row.model_version, {}).get("diagnosis_summary")
                 if pm_diag:
-                    p_row.diagnosis_summary = pm_diag
+                    p_row.diagnosis_summary = pm_diag if pm_ok else (pm_diag if str(pm_diag).startswith("[Fallback") else f"[Fallback - Gemini unavailable] {pm_diag}")
                 elif not p_row.diagnosis_summary:
-                    p_row.diagnosis_summary = f"{p_row.direction_predicted} target ${float(p_row.predicted_price_1h or 0):,.2f} vs actual ${act_p:,.2f} (diff ${float(p_row.absolute_error_usd or 0):,.2f}, {p_row.error_attribution_tag})."
+                    p_row.diagnosis_summary = f"[Fallback - Gemini unavailable] {p_row.direction_predicted} target ${float(p_row.predicted_price_1h or 0):,.2f} vs actual ${act_p:,.2f} (diff ${float(p_row.absolute_error_usd or 0):,.2f}, {p_row.error_attribution_tag})."
             session.flush()
     except Exception as pm_exc:
         logger.warning("Could not record hourly postmortem for tick %s: %s", prior.id, pm_exc)
@@ -1171,7 +1188,7 @@ def reconcile_pending_ticks(session: Session, current_tick: MarketTick) -> List[
                 pred_row.percentage_error = om["pct_err"]
                 pred_row.error_attribution_tag = om["tag"]
                 if not pred_row.diagnosis_summary:
-                    pred_row.diagnosis_summary = f"{pred_row.direction_predicted} target ${u_pred_p:,.2f} vs actual ${act_p:,.2f} (diff ${om['abs_err']:,.2f}, {om['tag']})."
+                    pred_row.diagnosis_summary = f"[Fallback - Gemini unavailable] {pred_row.direction_predicted} target ${u_pred_p:,.2f} vs actual ${act_p:,.2f} (diff ${om['abs_err']:,.2f}, {om['tag']})."
                 pred_row.reconciled_at = datetime.now(timezone.utc)
             session.flush()
     except Exception as orphan_exc:
