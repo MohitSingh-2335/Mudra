@@ -444,11 +444,3 @@ def query_similar_error_memories(query_text: str, n_results: int = 3, allow_gemi
     return get_rag_agent(allow_gemini=allow_gemini).query_memories(
         query_text=query_text, n_results=n_results, where={"type": "episodic_outcome"}, allow_gemini=allow_gemini,
     )
-
-
-def get_rag_embedding_mode() -> str:
-    return getattr(get_rag_agent(), "embedding_mode", "uninitialized")
-
-
-def get_rag_cooldown_remaining_sec() -> int:
-    return getattr(get_rag_agent(), "cooldown_remaining_sec", 0)
