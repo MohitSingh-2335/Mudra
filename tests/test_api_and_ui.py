@@ -278,3 +278,38 @@ def test_render_postmortem_html_table_wraps_full_diagnosis(monkeypatch):
     assert "sustained selling pressure across multiple candles." in body
     assert "<script>" not in body and "&lt;script&gt;" in body
 
+
+def test_benchmark_loaders_charts_and_consensus_cache(monkeypatch):
+    from src.ai.workflow import get_multi_model_consensus
+
+    app.load_benchmark_leaderboard.clear()
+    rows, gates = app.load_benchmark_leaderboard()
+    names = [r["Model"] for r in rows]
+    assert "Naive Persistence" in names
+    assert "Majority Class (Always-DOWN)" in names
+    assert any("Model 1" in n for n in names)
+    assert any("Chronos-2" in n for n in names)
+    m1_row = next(r for r in rows if "Model 1" in r["Model"])
+    assert "39 Clf / 26 Reg" in m1_row["Schema"]
+    assert gates
+
+    assert app.create_benchmark_bar_chart(rows, mode="accuracy").data
+    assert app.create_benchmark_bar_chart(rows, mode="zero_shot_rmse").data
+    assert app.create_shap_bar_chart(app.load_shap_importance(), target="classifier").data
+    assert app.create_shap_bar_chart(app.load_shap_importance(), target="regressor").data
+    assert app.create_backtest_sweep_chart(app.load_backtest_comparison()).data
+    assert app.create_walk_forward_chart(app.load_walk_forward_results()).data
+    assert app._escape_md_dollars("$100 vs $200") == r"\$100 vs \$200"
+
+    # Cached registered_models must bypass disk loader completely.
+    monkeypatch.setattr("src.model_loader.get_registered_models", lambda: (_ for _ in ()).throw(AssertionError("should not reload from disk")))
+
+    class _FakeClf:
+        def predict_proba(self, df):
+            return [[0.3, 0.7]]
+
+    cached = {"xgb_v9.0.0": {"features": ["rsi"], "classifier": _FakeClf()}}
+    mc = get_multi_model_consensus({"rsi": 55.0}, registered_models=cached)
+    assert mc["up_count"] == 1 and mc["total"] == 1
+
+
