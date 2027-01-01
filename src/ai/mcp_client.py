@@ -76,7 +76,7 @@ async def _call_tool_safe(session: Any, name: str, args: Dict[str, Any], timeout
         return None, (time.perf_counter() - t0) * 1000.0, (str(exc) or type(exc).__name__)
 
 
-async def _fetch_mcp_context_stdio(limit: int = 3, timeout_sec: float = 15.0) -> Dict[str, Any]:
+async def _fetch_mcp_context_stdio(limit: int = 3, timeout_sec: float = 15.0, include_errors: bool = True) -> Dict[str, Any]:
     async def _impl():
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
@@ -93,12 +93,14 @@ async def _fetch_mcp_context_stdio(limit: int = 3, timeout_sec: float = 15.0) ->
                 tools_res = await session.list_tools()
                 discovered = [t.name for t in tools_res.tools]
 
-                # Run fast derivatives and news HTTP tools concurrently before synchronous Neon query
+                # Run fast derivatives and news HTTP tools concurrently before optional DB query
                 (p_data, p_lat, p_err), (n_data, n_lat, n_err) = await asyncio.gather(
                     _call_tool_safe(session, "get_live_btc_derivatives_pulse", {}, timeout=6.0),
                     _call_tool_safe(session, "get_recent_btc_news_headlines", {"hours_back": 6, "max_items": 5}, timeout=6.0),
                 )
-                e_data, _, _ = await _call_tool_safe(session, "get_recent_prediction_error_memories", {"limit": limit}, timeout=8.0)
+                e_data = []
+                if include_errors:
+                    e_data, _, _ = await _call_tool_safe(session, "get_recent_prediction_error_memories", {"limit": limit}, timeout=8.0)
 
         return _build_context_payload(
             transport="mcp_stdio",
@@ -115,7 +117,7 @@ async def _fetch_mcp_context_stdio(limit: int = 3, timeout_sec: float = 15.0) ->
     return await asyncio.wait_for(_impl(), timeout=timeout_sec)
 
 
-def fetch_mcp_context(limit: int = 3, timeout_sec: float = 15.0) -> Dict[str, Any]:
+def fetch_mcp_context(limit: int = 3, timeout_sec: float = 15.0, include_errors: bool = True) -> Dict[str, Any]:
     """Fetches real-time derivatives pulse, news, and prediction error memories from MCP server."""
     if os.getenv("PYTEST_CURRENT_TEST") or "pytest" in sys.modules:
         try:
@@ -127,7 +129,7 @@ def fetch_mcp_context(limit: int = 3, timeout_sec: float = 15.0) -> Dict[str, An
             t0_p = time.perf_counter()
             pulse = get_live_btc_derivatives_pulse()
             p_lat = (time.perf_counter() - t0_p) * 1000.0
-            errs = get_recent_prediction_error_memories(limit=limit)
+            errs = get_recent_prediction_error_memories(limit=limit) if include_errors else []
             t0_n = time.perf_counter()
             news = get_recent_btc_news_headlines(hours_back=6, max_items=5)
             n_lat = (time.perf_counter() - t0_n) * 1000.0
@@ -152,7 +154,7 @@ def fetch_mcp_context(limit: int = 3, timeout_sec: float = 15.0) -> Dict[str, An
                     return executor.submit(asyncio.run, coro).result()
             return asyncio.run(coro)
 
-        res = _run_coro(_fetch_mcp_context_stdio(limit=limit, timeout_sec=timeout_sec))
+        res = _run_coro(_fetch_mcp_context_stdio(limit=limit, timeout_sec=timeout_sec, include_errors=include_errors))
         logger.info("MCP stdio context fetch succeeded (status: %s)", res.get("status"))
         return res
     except Exception as exc:
