@@ -10,7 +10,6 @@ services:
       - "8501:8501"
     environment:
       - DATABASE_URL=${DATABASE_URL:-}
-      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8501/_stcore/health"]
