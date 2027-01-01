@@ -8,3 +8,4 @@ python-binance==1.0.19
 # Testing
 pytest==8.2.2
 httpx>=0.27.1
+scipy>=1.11.0
