@@ -17,9 +17,9 @@ jobs:
       - name: Ping Mudra Streamlit Dashboard
         run: |
           echo "Pinging Mudra Streamlit Dashboard..."
-          curl -s -L --max-time 30 -o /dev/null -w "HTTP status: %{http_code}\n" https://mudra-trading.streamlit.app || true
+          curl -fsSL --max-time 30 -o /dev/null -w "HTTP status: %{http_code}\n" https://mudra-trading.streamlit.app
 
       - name: Wake Mudra Streamlit Dashboard (Browser Fallback)
-        uses: gpenessot/streamlit-keep-alive@main
+        uses: gpenessot/streamlit-keep-alive@1640101c229364726a5f3adf78ad095c53ef2283
         with:
           app-urls: https://mudra-trading.streamlit.app
