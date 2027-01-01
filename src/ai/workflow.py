@@ -272,14 +272,20 @@ def query_macro_sentiment_rag(
         return f"Macro context unavailable (ChromaDB offline): {e}"
 
 
-def get_multi_model_consensus(features: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """Computes direction consensus across registered models using classifier probabilities."""
+def get_multi_model_consensus(
+    features: Optional[Dict[str, Any]] = None,
+    registered_models: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     if not features or not isinstance(features, dict):
         return {"summary": "Consensus unavailable", "up_count": 0, "down_count": 0, "total": 0}
     try:
-        from src.model_loader import get_registered_models
+        if registered_models is None:
+            from src.model_loader import get_registered_models
+            models_map = get_registered_models()
+        else:
+            models_map = registered_models
         votes: Dict[str, str] = {}
-        for ver, info in get_registered_models().items():
+        for ver, info in models_map.items():
             req_f = info.get("features", [])
             if not req_f:
                 continue
