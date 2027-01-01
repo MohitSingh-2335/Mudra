@@ -308,10 +308,15 @@ def verify_db_schema(target_engine_or_conn: Optional[Any] = None) -> Dict[str, A
             yield target
 
     with _acquire_conn() as conn:
-        existing_tables = set(inspect(conn).get_table_names())
-        for tbl_name in CANONICAL_TABLE_COLUMNS:
+        inspector = inspect(conn)
+        existing_tables = set(inspector.get_table_names())
+        for tbl_name, expected_cols in CANONICAL_TABLE_COLUMNS.items():
             if tbl_name not in existing_tables:
                 raise SchemaDriftError(f"Required table '{tbl_name}' is missing from database schema.")
+            existing_cols = {c["name"] for c in inspector.get_columns(tbl_name)}
+            missing_cols = [col_name for col_name, _col_type, _nullable in expected_cols if col_name not in existing_cols]
+            if missing_cols:
+                raise SchemaDriftError(f"Table '{tbl_name}' is missing required column(s): {missing_cols}.")
         return {"status": "verified", "dialect": conn.dialect.name, "tables": len(CANONICAL_TABLE_COLUMNS)}
 
 
@@ -422,9 +427,6 @@ def get_db() -> Generator[Session, None, None]:
         session.close()
 
 
-_TICK_ID_UNUSED = None
-
-
 def init_db(target_engine: Optional[Engine] = None) -> None:
     target = target_engine or engine
     Base.metadata.create_all(bind=target)
@@ -456,7 +458,7 @@ def get_latest_market_ticks(limit: int = 100) -> pd.DataFrame:
             if not ticks:
                 return pd.DataFrame()
             df = pd.DataFrame([t.to_dict() for t in ticks])
-            df["timestamp"] = pd.to_datetime(df["timestamp"])
+            df["timestamp"] = pd.to_datetime(df["timestamp"], format="ISO8601", utc=True)
             return df.sort_values("timestamp").reset_index(drop=True)
     except Exception as exc:
         logger.warning("Failed to fetch market ticks: %s", type(exc).__name__)
@@ -464,14 +466,16 @@ def get_latest_market_ticks(limit: int = 100) -> pd.DataFrame:
 
 
 def _prediction_to_reconciliation_dict(cp: ModelPrediction, tick_ts: Any, start_price: Any) -> Dict[str, Any]:
-    ts = cp.reconciled_at or tick_ts
+    candle_ts = tick_ts or cp.reconciled_at
     fallback_start = (
         float(cp.predicted_price_1h) / (1.0 + float(cp.predicted_return_pct or 0.0) / 100.0)
         if cp.predicted_price_1h else None
     )
     return {
         "id": cp.id,
-        "timestamp": ts.isoformat() if hasattr(ts, "isoformat") else str(ts),
+        "timestamp": candle_ts.isoformat() if hasattr(candle_ts, "isoformat") else str(candle_ts),
+        "candle_timestamp": tick_ts.isoformat() if hasattr(tick_ts, "isoformat") else (str(tick_ts) if tick_ts is not None else None),
+        "reconciled_at": cp.reconciled_at.isoformat() if hasattr(cp.reconciled_at, "isoformat") else (str(cp.reconciled_at) if cp.reconciled_at is not None else None),
         "tick_id": cp.tick_id,
         "start_price": float(start_price) if start_price is not None else fallback_start,
         "predicted_price": cp.predicted_price_1h,
@@ -505,19 +509,23 @@ def get_reconciliation_history(limit: int = 500, model_version: Optional[str] = 
                 )
                 if model_version and model_version != "All Models":
                     cand_stmt = cand_stmt.where(ModelPrediction.model_version == model_version)
-                for cp, tick_ts, start_price in session.execute(cand_stmt.order_by(desc(ModelPrediction.reconciled_at)).limit(limit)).all():
+                for cp, tick_ts, start_price in session.execute(cand_stmt.order_by(desc(MarketTick.timestamp)).limit(limit)).all():
                     raw_data.append(_prediction_to_reconciliation_dict(cp, tick_ts, start_price))
             except Exception as c_err:
                 logger.warning("Failed to query model predictions: %s", c_err)
 
             try:
-                stmt = select(Reconciliation, MarketTick.model_version, MarketTick.close.label("start_price")).outerjoin(MarketTick, Reconciliation.tick_id == MarketTick.id)
+                stmt = select(Reconciliation, MarketTick.model_version, MarketTick.close.label("start_price"), MarketTick.timestamp.label("tick_ts")).outerjoin(MarketTick, Reconciliation.tick_id == MarketTick.id)
                 if model_version and model_version != "All Models":
                     stmt = stmt.where(MarketTick.model_version == model_version)
-                for r, m_ver, start_price in session.execute(stmt.order_by(desc(Reconciliation.timestamp)).limit(limit)).all():
+                for r, m_ver, start_price, tick_ts in session.execute(stmt.order_by(desc(Reconciliation.timestamp)).limit(limit)).all():
                     item = r.to_dict()
                     item["model_version"] = m_ver or ACTIVE_MODEL_VERSION
                     item["start_price"] = float(start_price) if start_price is not None else None
+                    item["candle_timestamp"] = tick_ts.isoformat() if hasattr(tick_ts, "isoformat") else (str(tick_ts) if tick_ts is not None else None)
+                    item["reconciled_at"] = item.get("timestamp")
+                    if tick_ts is not None:
+                        item["timestamp"] = tick_ts.isoformat() if hasattr(tick_ts, "isoformat") else str(tick_ts)
                     item["diagnosis_summary"] = None
                     raw_data.append(item)
             except Exception as r_err:
@@ -535,7 +543,7 @@ def get_reconciliation_history(limit: int = 500, model_version: Optional[str] = 
                     deduped.append(item)
 
             df = pd.DataFrame(deduped)
-            df["timestamp"] = pd.to_datetime(df["timestamp"])
+            df["timestamp"] = pd.to_datetime(df["timestamp"], format="ISO8601", utc=True)
             return df.sort_values("timestamp", ascending=False).reset_index(drop=True).head(limit)
     except Exception as exc:
         logger.warning("Failed to fetch reconciliation history: %s", exc)
@@ -569,7 +577,7 @@ def get_portfolio_history(limit: Optional[int] = 500) -> pd.DataFrame:
             if not records:
                 return pd.DataFrame()
             df = pd.DataFrame([p.to_dict() for p in records])
-            df["timestamp"] = pd.to_datetime(df["timestamp"])
+            df["timestamp"] = pd.to_datetime(df["timestamp"], format="ISO8601", utc=True)
             return df.sort_values("timestamp").reset_index(drop=True)
     except Exception as exc:
         logger.warning("Failed to fetch portfolio history: %s", type(exc).__name__)
@@ -728,6 +736,108 @@ def get_api_telemetry_breakdown(hours: int = 24) -> List[Dict[str, Any]]:
         return []
 
 
+def get_model_live_stats() -> List[Dict[str, Any]]:
+    try:
+        from sqlalchemy import case
+        with get_db() as s:
+            rows = s.execute(
+                select(
+                    ModelPrediction.model_version,
+                    func.count(ModelPrediction.id),
+                    func.sum(case((ModelPrediction.direction_correct.is_(True), 1), else_=0)),
+                    func.avg(ModelPrediction.absolute_error_usd),
+                    func.avg(ModelPrediction.predicted_price_1h - ModelPrediction.actual_price_at_t_plus_1),
+                )
+                .where(ModelPrediction.outcome_tick_id.isnot(None))
+                .group_by(ModelPrediction.model_version)
+            ).all()
+            out = []
+            for ver, total, hits, mae_usd, bias_usd in rows:
+                cnt = int(total or 0)
+                if not ver or cnt <= 0:
+                    continue
+                out.append({
+                    "model_version": str(ver),
+                    "evaluated_hours": cnt,
+                    "hit_rate_pct": round((int(hits or 0) / cnt) * 100.0, 2),
+                    "mae_usd": round(float(mae_usd or 0.0), 2),
+                    "mean_bias_usd": round(float(bias_usd or 0.0), 2),
+                })
+            return sorted(out, key=lambda r: r["model_version"])
+    except Exception as exc:
+        logger.warning("Failed to aggregate model live stats: %s", type(exc).__name__)
+        return []
+
+
+def get_error_tag_breakdown(model_version: Optional[str] = None) -> List[Dict[str, Any]]:
+    try:
+        with get_db() as s:
+            stmt = (
+                select(ModelPrediction.error_attribution_tag, func.count(ModelPrediction.id))
+                .where(ModelPrediction.outcome_tick_id.isnot(None), ModelPrediction.error_attribution_tag.isnot(None))
+            )
+            if model_version and model_version != "All Models":
+                stmt = stmt.where(ModelPrediction.model_version == model_version)
+            rows = s.execute(stmt.group_by(ModelPrediction.error_attribution_tag)).all()
+            if not rows and (not model_version or model_version == ACTIVE_MODEL_VERSION):
+                rows = s.execute(
+                    select(Reconciliation.error_attribution_tag, func.count(Reconciliation.id))
+                    .where(Reconciliation.error_attribution_tag.isnot(None))
+                    .group_by(Reconciliation.error_attribution_tag)
+                ).all()
+            out = [{"tag": str(tag), "count": int(cnt or 0)} for tag, cnt in rows if tag]
+            return sorted(out, key=lambda r: -r["count"])
+    except Exception as exc:
+        logger.warning("Failed to aggregate error tags: %s", type(exc).__name__)
+        return []
+
+
+def get_council_audit_breakdown() -> List[Dict[str, Any]]:
+    try:
+        with get_db() as s:
+            rows = s.execute(
+                select(CouncilAudit.final_decision, CouncilAudit.risk_verdict, func.count(CouncilAudit.id))
+                .group_by(CouncilAudit.final_decision, CouncilAudit.risk_verdict)
+            ).all()
+            out = [
+                {"final_decision": str(dec or "HOLD"), "risk_verdict": str(vrd or "APPROVED"), "count": int(cnt or 0)}
+                for dec, vrd, cnt in rows
+            ]
+            return sorted(out, key=lambda r: -r["count"])
+    except Exception as exc:
+        logger.warning("Failed to aggregate council audits: %s", type(exc).__name__)
+        return []
+
+
+def get_registry_summary() -> List[Dict[str, Any]]:
+    try:
+        with get_db() as s:
+            rows = s.execute(
+                select(
+                    ModelRegistry.model_version,
+                    ModelRegistry.current_status,
+                    ModelRegistry.feature_schema_version,
+                    ModelRegistry.classifier_sha256,
+                    ModelRegistry.regressor_sha256,
+                    ModelRegistry.created_at,
+                ).order_by(ModelRegistry.id.asc())
+            ).all()
+            return [
+                {
+                    "model_version": str(ver),
+                    "status": str(st),
+                    "schema": str(sc),
+                    "clf_sha12": str(c_sha or "")[:12],
+                    "reg_sha12": str(r_sha or "")[:12],
+                    "registered_at": ca.isoformat()[:10] if hasattr(ca, "isoformat") else str(ca or "")[:10],
+                }
+                for ver, st, sc, c_sha, r_sha, ca in rows
+            ]
+    except Exception as exc:
+        logger.warning("Failed to load model registry summary: %s", type(exc).__name__)
+        return []
+
+
 __all__ = [
     "Base", "MarketTick", "ApiTelemetry", "CouncilAudit", "Reconciliation",
     "PaperPortfolio", "ModelRegistry", "ModelPrediction", "HourlyPostmortem",
@@ -738,4 +848,6 @@ __all__ = [
     "get_portfolio_kpis", "get_latest_council_audit", "log_telemetry",
     "get_api_telemetry_summary", "get_model_reconciled_counts",
     "get_latest_hourly_postmortems", "get_api_telemetry_breakdown",
+    "get_model_live_stats", "get_error_tag_breakdown",
+    "get_council_audit_breakdown", "get_registry_summary",
 ]
