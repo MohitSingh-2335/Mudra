@@ -348,7 +348,7 @@ def embed_texts(
 
     t0 = time.perf_counter()
     try:
-        client = genai.Client(api_key=key)
+        client = genai.Client(api_key=key, http_options=types.HttpOptions(timeout=20000))
         cfg = types.EmbedContentConfig(output_dimensionality=output_dimensionality)
         res = client.models.embed_content(model="gemini-embedding-001", contents=texts, config=cfg)
         lat_ms = (time.perf_counter() - t0) * 1000.0
