@@ -204,6 +204,50 @@ def test_mcp_news_headlines_and_agent_integration(monkeypatch):
     assert res["articles"][0]["source"] == "CoinDesk"
 
 
+def test_kraken_funding_uses_relative_rate_not_usd(monkeypatch):
+    from types import SimpleNamespace
+    import src.mcp_server as mcp_srv
+
+    def _kraken_get(url, **kwargs):
+        if "deribit.com" in url:
+            return SimpleNamespace(status_code=503, json=lambda: {})
+        if "kraken.com" in url:
+            return SimpleNamespace(
+                status_code=200,
+                json=lambda: {
+                    "tickers": [{
+                        "symbol": "PF_XBTUSD",
+                        "markPrice": 48937.06,
+                        "indexPrice": 48938.90,
+                        "fundingRate": -0.203539337561,
+                        "relativeFundingRate": -4.162975e-06,
+                    }]
+                },
+            )
+        return SimpleNamespace(status_code=404, json=lambda: {})
+
+    monkeypatch.setattr(mcp_srv.requests, "get", _kraken_get)
+    pulse = mcp_srv.get_live_btc_derivatives_pulse()
+    assert pulse["status"] == "LIVE"
+    assert pulse["source"] == "kraken_futures"
+    assert pulse["funding_rate_8h_pct"] == pytest.approx(-0.00333, abs=1e-5)
+    assert pulse["derivatives_regime"] == "Neutral Funding"
+
+    # Missing relativeFundingRate must return None instead of USD fundingRate.
+    monkeypatch.setattr(
+        mcp_srv.requests,
+        "get",
+        lambda url, **kw: (
+            SimpleNamespace(status_code=503, json=lambda: {})
+            if "deribit.com" in url
+            else SimpleNamespace(status_code=200, json=lambda: {"tickers": [{"symbol": "PF_XBTUSD", "markPrice": 48937.0, "indexPrice": 48939.0, "fundingRate": -0.2035}]})
+        ),
+    )
+    pulse_none = mcp_srv.get_live_btc_derivatives_pulse()
+    assert pulse_none["funding_rate_8h_pct"] is None
+    assert pulse_none["derivatives_regime"] == "Unavailable"
+
+
 def test_gemini_postmortem_offline_handling():
     # verifies gemini postmortem generator returns honest unavailable status under test
     tick_features = {"close": 65000.0, "volatility_range_pct": 1.2, "taker_buy_ratio": 0.52, "rsi_estimate": 55.0}
